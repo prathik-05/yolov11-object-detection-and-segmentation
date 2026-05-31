@@ -1,0 +1,18 @@
+# YOLOv11 Object Detection & Segmentation — Production Requirements
+# Python >= 3.10 recommended
+
+# Core ML
+ultralytics>=8.3.0          # YOLOv11 support
+torch>=2.2.0
+torchvision>=0.17.0
+
+# Computer Vision
+opencv-python-headless>=4.9.0  # headless for server/cloud deployments
+Pillow>=10.3.0
+numpy>=1.26.0
+
+# Web App
+streamlit>=1.35.0
+
+# Utilities
+python-dotenv>=1.0.0           # env-var management for secrets
