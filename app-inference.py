@@ -963,51 +963,269 @@ def tab_video(model, seg, conf, iou, maxd, multi_on):
 
 
 def tab_webcam(model, seg, conf, iou, maxd, multi_on):
-    """Browser camera capture (works on Streamlit Cloud, desktop & mobile) + optional local webcam stream."""
-    cam_img = st.camera_input("CAPTURE FROM CAMERA", key="browser_cam")
-    if cam_img is not None:
-        pil = Image.open(cam_img).convert("RGB")
-        w, h = pil.size
-        bgr = cv2.cvtColor(np.array(pil), cv2.COLOR_RGB2BGR)
-        with st.spinner("DETECTING…"):
-            t0 = time.perf_counter()
-            ann, counts, dets = run_inference(bgr, model, conf, iou, seg, maxd, multi_on)
-            ms = (time.perf_counter() - t0) * 1000
-        ann_rgb = cv2.cvtColor(ann, cv2.COLOR_BGR2RGB)
-        st.markdown(f'<div class="plate-bar"><span class="plate-name">CAMERA CAPTURE</span><span class="plate-spec">{w} × {h} PX</span></div>', unsafe_allow_html=True)
-        st.image(ann_rgb, use_container_width=True)
-        render_results(dets, counts, ms)
-        render_exports("camera_capture.png", ann_rgb, dets, counts, ms)
+    """Live camera stream with explicit Start/Stop permission control (runs in browser on cloud)."""
+    import streamlit.components.v1 as components
 
-    with st.expander("CONTINUOUS LOCAL WEBCAM (DESKTOP ONLY)", expanded=False):
-        st.caption("Uses OpenCV VideoCapture(0) when running locally on your own computer.")
+    if "live_cam_on" not in st.session_state:
+        st.session_state.live_cam_on = False
+
+    b1, b2, _ = st.columns([1.2, 1.2, 4])
+    with b1:
+        if st.button("START LIVE CAMERA", type="primary", use_container_width=True, key="live_start"):
+            st.session_state.live_cam_on = True
+    with b2:
+        if st.button("STOP", use_container_width=True, key="live_stop", disabled=not st.session_state.live_cam_on):
+            st.session_state.live_cam_on = False
+
+    if st.session_state.live_cam_on:
+        conf_js = f"{conf:.2f}"
+        maxd_js = int(maxd)
+        components.html(
+            f"""
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8" />
+<style>
+  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+  body {{
+    background: #0C0908;
+    color: #F7EDE6;
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', Arial, sans-serif;
+    padding: 4px;
+  }}
+  .wrap {{
+    display: grid;
+    grid-template-columns: minmax(0, 3fr) minmax(190px, 1fr);
+    gap: 14px;
+    align-items: start;
+  }}
+  @media (max-width: 720px) {{
+    .wrap {{ grid-template-columns: 1fr; }}
+  }}
+  .stage {{
+    position: relative;
+    width: 100%;
+    background: #1B1413;
+    border: 1px solid rgba(247, 237, 230, 0.12);
+    border-radius: 14px;
+    overflow: hidden;
+    aspect-ratio: 16 / 9;
+  }}
+  video, canvas {{
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }}
+  .status {{
+    position: absolute;
+    top: 12px;
+    left: 12px;
+    background: rgba(12, 9, 8, 0.78);
+    border: 1px solid rgba(224, 58, 62, 0.45);
+    color: #F7EDE6;
+    font-size: 11px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    padding: 5px 10px;
+    border-radius: 999px;
+    z-index: 3;
+  }}
+  .panel {{
+    background: #1B1413;
+    border: 1px solid rgba(247, 237, 230, 0.10);
+    border-radius: 14px;
+    padding: 14px;
+  }}
+  .kpis {{
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+    margin-bottom: 12px;
+  }}
+  .kpi {{
+    background: #120E0D;
+    border: 1px solid rgba(247, 237, 230, 0.08);
+    border-radius: 10px;
+    padding: 8px 10px;
+  }}
+  .kpi-l {{ font-size: 9px; letter-spacing: 0.1em; color: #9A8C84; text-transform: uppercase; }}
+  .kpi-v {{ font-size: 20px; font-weight: 600; color: #E03A3E; margin-top: 2px; font-variant-numeric: tabular-nums; }}
+  .kpi-v.sage {{ color: #8FAF8A; }}
+  .h {{
+    font-size: 10px;
+    letter-spacing: 0.12em;
+    color: #DFC7B0;
+    text-transform: uppercase;
+    padding-bottom: 6px;
+    margin-bottom: 6px;
+    border-bottom: 1px solid rgba(247, 237, 230, 0.10);
+  }}
+  .row {{
+    display: flex;
+    justify-content: space-between;
+    font-size: 12px;
+    padding: 4px 0;
+    border-bottom: 1px solid rgba(247, 237, 230, 0.05);
+    text-transform: uppercase;
+  }}
+  .row:last-child {{ border-bottom: none; }}
+  .row span:last-child {{ color: #DFC7B0; font-variant-numeric: tabular-nums; }}
+  .err {{
+    padding: 20px;
+    color: #E03A3E;
+    font-size: 13px;
+    line-height: 1.5;
+  }}
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="stage" id="stage">
+      <div class="status" id="status">Requesting camera permission…</div>
+      <video id="vid" autoplay playsinline muted></video>
+      <canvas id="cv"></canvas>
+    </div>
+    <div class="panel">
+      <div class="kpis">
+        <div class="kpi"><div class="kpi-l">FPS</div><div class="kpi-v sage" id="fps">0.0</div></div>
+        <div class="kpi"><div class="kpi-l">OBJECTS</div><div class="kpi-v" id="cnt">0</div></div>
+      </div>
+      <div class="h">Live counts</div>
+      <div id="list"><div class="row"><span>Waiting…</span><span>—</span></div></div>
+    </div>
+  </div>
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+  <script>
+    const MIN_SCORE = {conf_js};
+    const MAX_DET = {maxd_js};
+    const video = document.getElementById('vid');
+    const canvas = document.getElementById('cv');
+    const ctx = canvas.getContext('2d');
+    const statusEl = document.getElementById('status');
+    const fpsEl = document.getElementById('fps');
+    const cntEl = document.getElementById('cnt');
+    const listEl = document.getElementById('list');
+    let stream = null;
+    let model = null;
+    let running = true;
+    let frames = 0;
+    let lastT = performance.now();
+
+    function stopAll() {{
+      running = false;
+      if (stream) {{
+        stream.getTracks().forEach(t => t.stop());
+        stream = null;
+      }}
+    }}
+    window.addEventListener('beforeunload', stopAll);
+    window.addEventListener('pagehide', stopAll);
+
+    async function loop() {{
+      if (!running || !model || video.readyState < 2) {{
+        if (running) requestAnimationFrame(loop);
+        return;
+      }}
+      if (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight) {{
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+      }}
+      const preds = await model.detect(video, MAX_DET, MIN_SCORE);
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      const counts = {{}};
+      preds.forEach(p => {{
+        const [x, y, w, h] = p.bbox;
+        const lbl = `${{p.class.toUpperCase()}} ${{Math.round(p.score * 100)}}%`;
+        counts[p.class] = (counts[p.class] || 0) + 1;
+        ctx.strokeStyle = '#E03A3E';
+        ctx.lineWidth = Math.max(2, Math.round(Math.min(canvas.width, canvas.height) / 280));
+        ctx.strokeRect(x, y, w, h);
+        ctx.font = '600 13px -apple-system, BlinkMacSystemFont, Arial, sans-serif';
+        const tw = ctx.measureText(lbl).width + 12;
+        const ly = Math.max(0, y - 22);
+        ctx.fillStyle = 'rgba(12, 9, 8, 0.85)';
+        ctx.fillRect(x, ly, tw, 22);
+        ctx.strokeStyle = '#E03A3E';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(x, ly, tw, 22);
+        ctx.fillStyle = '#F7EDE6';
+        ctx.fillText(lbl, x + 6, ly + 15);
+      }});
+      cntEl.textContent = preds.length;
+      const entries = Object.entries(counts).sort((a, b) => b[1] - a[1]);
+      listEl.innerHTML = entries.length
+        ? entries.map(([k, v]) => `<div class="row"><span>${{k}}</span><span>${{v}}</span></div>`).join('')
+        : '<div class="row"><span>No objects</span><span>0</span></div>';
+      frames++;
+      const now = performance.now();
+      if (now - lastT >= 750) {{
+        fpsEl.textContent = ((frames * 1000) / (now - lastT)).toFixed(1);
+        frames = 0;
+        lastT = now;
+      }}
+      if (running) requestAnimationFrame(loop);
+    }}
+
+    (async () => {{
+      try {{
+        stream = await navigator.mediaDevices.getUserMedia({{
+          video: {{ facingMode: 'environment', width: {{ ideal: 1280 }}, height: {{ ideal: 720 }} }},
+          audio: false,
+        }});
+        video.srcObject = stream;
+        statusEl.textContent = 'Loading detector…';
+        model = await cocoSsd.load({{ base: 'lite_mobilenet_v2' }});
+        statusEl.textContent = 'LIVE · 80 COCO CLASSES';
+        loop();
+      }} catch (e) {{
+        statusEl.textContent = 'Camera blocked';
+        document.getElementById('stage').innerHTML =
+          `<div class="err">Camera access denied or unavailable: ${{e.message || e}}. Allow camera permission in your browser and press Start again.</div>`;
+      }}
+    }})();
+  </script>
+</body>
+</html>
+            """,
+            height=480,
+        )
+        st.caption("Click STOP above to release the camera immediately. Runs real-time 80-class COCO detection directly in your browser (works on desktop, phone & Streamlit Cloud).")
+    else:
+        st.markdown(
+            '<div class="panel" style="padding:36px 24px;text-align:center;margin-top:10px">'
+            '<div style="font:500 20px/1.2 Times New Roman,serif;text-transform:uppercase;color:#F7EDE6;margin-bottom:8px">LIVE CAMERA DETECTION</div>'
+            '<div style="font:400 12px/1.5 -apple-system,Arial,sans-serif;color:#9A8C84">Press START LIVE CAMERA to grant browser camera permission and detect objects in real time.</div>'
+            '</div>',
+            unsafe_allow_html=True,
+        )
+
+    with st.expander("DESKTOP PYTHON OPENCV STREAM (LOCAL ONLY)", expanded=False):
+        st.caption("Uses your local YOLOv11 weights with OpenCV VideoCapture(0) when running on your computer.")
         if "wc" not in st.session_state:
             st.session_state.wc = False
         c1, c2, _ = st.columns([1, 1, 4])
         with c1:
-            if st.button("START", use_container_width=True, key="wstart"):
+            if st.button("START LOCAL", use_container_width=True, key="wstart"):
                 st.session_state.wc = True
         with c2:
-            if st.button("STOP", use_container_width=True, key="wstop"):
+            if st.button("STOP LOCAL", use_container_width=True, key="wstop"):
                 st.session_state.wc = False
         if not st.session_state.wc:
             return
-
         cap = cv2.VideoCapture(0)
         if not cap.isOpened():
-            st.error("COULD NOT OPEN LOCAL CAMERA. USE THE BROWSER CAMERA ABOVE ON CLOUD.")
+            st.error("COULD NOT OPEN LOCAL CAMERA.")
             st.session_state.wc = False
             return
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
-        cap.set(cv2.CAP_PROP_FPS, 30)
-
         vcol, scol = st.columns([3, 1], gap="medium")
         with vcol:
             fslot = st.empty()
         with scol:
             kpi_slot, sslot = st.empty(), st.empty()
-
         prev, fc, fps_v = time.time(), 0, 0.0
         try:
             while st.session_state.wc:
