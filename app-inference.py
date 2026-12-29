@@ -292,8 +292,9 @@ section[data-testid="stSidebar"] .stCheckbox [data-testid="stWidgetLabel"] p {
   letter-spacing: 0.1em !important;
   color: var(--muted) !important;
 }
-/* Real clickable circular + button (version-proof across Streamlit 1.35+ / Cloud latest) */
-[data-testid="stFileUploaderDropzone"] button {
+/* Real clickable circular + button ONLY (never touch uploaded file delete/× button!) */
+[data-testid="stFileUploaderDropzone"] > span > button,
+[data-testid="stFileUploaderDropzone"] > button {
   position: relative !important;
   width: 72px !important;
   height: 72px !important;
@@ -314,10 +315,12 @@ section[data-testid="stSidebar"] .stCheckbox [data-testid="stWidgetLabel"] p {
   cursor: pointer !important;
   transition: transform 220ms var(--ease), background-color 220ms var(--ease), border-color 220ms var(--ease) !important;
 }
-[data-testid="stFileUploaderDropzone"] button > * {
+[data-testid="stFileUploaderDropzone"] > span > button > *,
+[data-testid="stFileUploaderDropzone"] > button > * {
   display: none !important;
 }
-[data-testid="stFileUploaderDropzone"] button::after {
+[data-testid="stFileUploaderDropzone"] > span > button::after,
+[data-testid="stFileUploaderDropzone"] > button::after {
   content: '+';
   position: absolute !important;
   inset: 0 !important;
@@ -331,13 +334,42 @@ section[data-testid="stSidebar"] .stCheckbox [data-testid="stWidgetLabel"] p {
   color: var(--cream);
   margin: 0 !important;
 }
-[data-testid="stFileUploaderDropzone"] button:hover {
+[data-testid="stFileUploaderDropzone"] > span > button:hover,
+[data-testid="stFileUploaderDropzone"] > button:hover {
   background: var(--red) !important;
   border-color: var(--cream) !important;
   transform: scale(1.06) !important;
 }
-[data-testid="stFileUploaderDropzone"] button:active {
+[data-testid="stFileUploaderDropzone"] > span > button:active,
+[data-testid="stFileUploaderDropzone"] > button:active {
   transform: scale(0.96) !important;
+}
+/* Keep uploaded file remove/× buttons normal and never styled as + */
+[data-testid="stFileUploaderFile"] button,
+[data-testid="stFileUploaderDeleteBtn"] button,
+[data-testid="stFileUploaderFileData"] button {
+  width: auto !important;
+  height: auto !important;
+  min-width: 28px !important;
+  min-height: 28px !important;
+  padding: 4px !important;
+  border-radius: 6px !important;
+  background: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
+  font-size: 14px !important;
+  line-height: 1 !important;
+}
+[data-testid="stFileUploaderFile"] button::after,
+[data-testid="stFileUploaderDeleteBtn"] button::after,
+[data-testid="stFileUploaderFileData"] button::after {
+  content: none !important;
+  display: none !important;
+}
+[data-testid="stFileUploaderFile"] button > *,
+[data-testid="stFileUploaderDeleteBtn"] button > *,
+[data-testid="stFileUploaderFileData"] button > * {
+  display: inline-flex !important;
 }
 
 /* Segmented preview mode (Apple pill bar) */
@@ -526,7 +558,8 @@ div[data-testid="stRadio"] > div[role="radiogroup"] label > div:first-child { di
   .kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .bar-row { grid-template-columns: minmax(72px, 110px) 1fr 64px; gap: 8px; }
   .stTabs [data-baseweb="tab-list"] { gap: 18px !important; }
-  [data-testid="stFileUploaderDropzone"] button { width: 68px !important; min-width: 68px !important; height: 68px !important; min-height: 68px !important; }
+  [data-testid="stFileUploaderDropzone"] > span > button,
+  [data-testid="stFileUploaderDropzone"] > button { width: 68px !important; min-width: 68px !important; height: 68px !important; min-height: 68px !important; }
 }
 #MainMenu, footer, .stDeployButton,
 [data-testid="stAppDeployButton"],
@@ -930,54 +963,71 @@ def tab_video(model, seg, conf, iou, maxd, multi_on):
 
 
 def tab_webcam(model, seg, conf, iou, maxd, multi_on):
-    st.info("LIVE CAMERA REQUIRES RUNNING LOCALLY WITH A WEBCAM.")
-    if "wc" not in st.session_state:
-        st.session_state.wc = False
-    c1, c2, _ = st.columns([1, 1, 5])
-    with c1:
-        if st.button("START", use_container_width=True, key="wstart"):
-            st.session_state.wc = True
-    with c2:
-        if st.button("STOP", use_container_width=True, key="wstop"):
+    """Browser camera capture (works on Streamlit Cloud, desktop & mobile) + optional local webcam stream."""
+    cam_img = st.camera_input("CAPTURE FROM CAMERA", key="browser_cam")
+    if cam_img is not None:
+        pil = Image.open(cam_img).convert("RGB")
+        w, h = pil.size
+        bgr = cv2.cvtColor(np.array(pil), cv2.COLOR_RGB2BGR)
+        with st.spinner("DETECTING…"):
+            t0 = time.perf_counter()
+            ann, counts, dets = run_inference(bgr, model, conf, iou, seg, maxd, multi_on)
+            ms = (time.perf_counter() - t0) * 1000
+        ann_rgb = cv2.cvtColor(ann, cv2.COLOR_BGR2RGB)
+        st.markdown(f'<div class="plate-bar"><span class="plate-name">CAMERA CAPTURE</span><span class="plate-spec">{w} × {h} PX</span></div>', unsafe_allow_html=True)
+        st.image(ann_rgb, use_container_width=True)
+        render_results(dets, counts, ms)
+        render_exports("camera_capture.png", ann_rgb, dets, counts, ms)
+
+    with st.expander("CONTINUOUS LOCAL WEBCAM (DESKTOP ONLY)", expanded=False):
+        st.caption("Uses OpenCV VideoCapture(0) when running locally on your own computer.")
+        if "wc" not in st.session_state:
             st.session_state.wc = False
-    if not st.session_state.wc:
-        return
+        c1, c2, _ = st.columns([1, 1, 4])
+        with c1:
+            if st.button("START", use_container_width=True, key="wstart"):
+                st.session_state.wc = True
+        with c2:
+            if st.button("STOP", use_container_width=True, key="wstop"):
+                st.session_state.wc = False
+        if not st.session_state.wc:
+            return
 
-    cap = cv2.VideoCapture(0)
-    if not cap.isOpened():
-        st.error("COULD NOT OPEN CAMERA.")
-        st.session_state.wc = False
-        return
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
-    cap.set(cv2.CAP_PROP_FPS, 30)
+        cap = cv2.VideoCapture(0)
+        if not cap.isOpened():
+            st.error("COULD NOT OPEN LOCAL CAMERA. USE THE BROWSER CAMERA ABOVE ON CLOUD.")
+            st.session_state.wc = False
+            return
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+        cap.set(cv2.CAP_PROP_FPS, 30)
 
-    vcol, scol = st.columns([3, 1], gap="medium")
-    with vcol:
-        fslot = st.empty()
-    with scol:
-        kpi_slot, sslot = st.empty(), st.empty()
+        vcol, scol = st.columns([3, 1], gap="medium")
+        with vcol:
+            fslot = st.empty()
+        with scol:
+            kpi_slot, sslot = st.empty(), st.empty()
 
-    prev, fc, fps_v = time.time(), 0, 0.0
-    try:
-        while st.session_state.wc:
-            ret, frame = cap.read()
-            if not ret:
-                break
-            tf0 = time.perf_counter()
-            ann, cnts, _ = run_inference(frame, model, conf, iou, seg, maxd, multi_on)
-            f_ms = (time.perf_counter() - tf0) * 1000
-            fc += 1
-            now = time.time()
-            if now - prev >= 1.0:
-                fps_v, fc, prev = fc / (now - prev), 0, now
-            fslot.image(cv2.cvtColor(ann, cv2.COLOR_BGR2RGB), use_container_width=True)
-            kpi_slot.markdown(f'<div class="live-grid"><div class="live-cell"><div class="live-k">FPS</div><div class="live-v">{fps_v:.1f}</div></div><div class="live-cell"><div class="live-k">LATENCY</div><div class="live-v">{f_ms:.0f}MS</div></div></div>', unsafe_allow_html=True)
-            rows = "".join(f'<div class="live-row"><span>{o}</span><span>{c}</span></div>' for o, c in sorted(cnts.items(), key=lambda x: -x[1]))
-            sslot.markdown(f'<div class="panel" style="margin-top:0;padding:14px"><div class="panel-head"><span class="panel-title">LIVE</span></div>{rows}</div>', unsafe_allow_html=True)
-    finally:
-        cap.release()
-        sslot.empty()
+        prev, fc, fps_v = time.time(), 0, 0.0
+        try:
+            while st.session_state.wc:
+                ret, frame = cap.read()
+                if not ret:
+                    break
+                tf0 = time.perf_counter()
+                ann, cnts, _ = run_inference(frame, model, conf, iou, seg, maxd, multi_on)
+                f_ms = (time.perf_counter() - tf0) * 1000
+                fc += 1
+                now = time.time()
+                if now - prev >= 1.0:
+                    fps_v, fc, prev = fc / (now - prev), 0, now
+                fslot.image(cv2.cvtColor(ann, cv2.COLOR_BGR2RGB), use_container_width=True)
+                kpi_slot.markdown(f'<div class="live-grid"><div class="live-cell"><div class="live-k">FPS</div><div class="live-v">{fps_v:.1f}</div></div><div class="live-cell"><div class="live-k">LATENCY</div><div class="live-v">{f_ms:.0f}MS</div></div></div>', unsafe_allow_html=True)
+                rows = "".join(f'<div class="live-row"><span>{o}</span><span>{c}</span></div>' for o, c in sorted(cnts.items(), key=lambda x: -x[1]))
+                sslot.markdown(f'<div class="panel" style="margin-top:0;padding:14px"><div class="panel-head"><span class="panel-title">LIVE</span></div>{rows}</div>', unsafe_allow_html=True)
+        finally:
+            cap.release()
+            sslot.empty()
 
 
 def main():
