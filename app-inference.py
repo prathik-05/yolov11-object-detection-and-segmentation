@@ -17,6 +17,9 @@ import torch
 import time
 import logging
 from collections import Counter, defaultdict
+import io
+import json
+import csv
 import tempfile
 import os
  
@@ -341,6 +344,10 @@ div[data-testid="stSlider"] label { color: #94a3b8 !important; font-size: 0.82re
   border-color: rgba(99,102,241,0.3) !important;
 }
  
+/* Fix misaligned default Streamlit tab underline */
+[data-baseweb="tab-highlight"] { display: none !important; }
+[data-baseweb="tab-border"] { background-color: rgba(99,102,241,0.12) !important; }
+
 /* Hide Streamlit branding */
 #MainMenu, footer, header { visibility: hidden !important; }
 .viewerBadge_container__1QSob { display: none !important; }
@@ -464,11 +471,12 @@ def _hud(img, counts):
 # ══════════════════════════════════════════════════════════════════════════════
 # SEGMENTATION INFERENCE
 # ══════════════════════════════════════════════════════════════════════════════
-def seg_infer(model, img_bgr, conf, iou, max_det):
+def seg_infer(model, img_bgr, conf, iou, max_det, use_multiscale=True):
     h,w = img_bgr.shape[:2]
     ann = img_bgr.copy()
     dets,labels=[],[]
-    r = model(img_bgr, conf=conf, iou=iou, max_det=max_det, imgsz=1280, verbose=False)[0]
+    sz = 1280 if use_multiscale else 640
+    r = model(img_bgr, conf=conf, iou=iou, max_det=max_det, imgsz=sz, verbose=False)[0]
     if r.boxes is None or len(r.boxes)==0: return ann,{},[]
     boxes,masks=r.boxes,r.masks
     if masks is not None:
@@ -498,11 +506,14 @@ def seg_infer(model, img_bgr, conf, iou, max_det):
 # ══════════════════════════════════════════════════════════════════════════════
 # DETECTION INFERENCE
 # ══════════════════════════════════════════════════════════════════════════════
-def det_infer(model, img_bgr, conf, iou, max_det):
+def det_infer(model, img_bgr, conf, iou, max_det, use_multiscale=True):
     h,w=img_bgr.shape[:2]
     ann=img_bgr.copy()
     dets,labels=[],[]
-    fb,fs,fl=multiscale(model,img_bgr,conf,iou,max_det)
+    if use_multiscale:
+        fb,fs,fl=multiscale(model,img_bgr,conf,iou,max_det)
+    else:
+        fb,fs,fl=_single(model,img_bgr,conf,iou,max_det,640)
     for box,score,cls_id in zip(fb,fs,fl):
         x1,y1,x2,y2=map(int,box)
         x1,y1=max(0,x1),max(0,y1); x2,y2=min(w,x2),min(h,y2)
@@ -520,23 +531,23 @@ def det_infer(model, img_bgr, conf, iou, max_det):
 # ══════════════════════════════════════════════════════════════════════════════
 # UNIFIED RUN INFERENCE
 # ══════════════════════════════════════════════════════════════════════════════
-def run_inference(img_bgr, model, conf=0.35, iou=0.45, segmentation=False, max_det=200):
+def run_inference(img_bgr, model, conf=0.35, iou=0.45, segmentation=False, max_det=200, use_multiscale=True):
     if img_bgr.ndim==2: img_bgr=cv2.cvtColor(img_bgr,cv2.COLOR_GRAY2BGR)
     elif img_bgr.shape[2]==4: img_bgr=cv2.cvtColor(img_bgr,cv2.COLOR_RGBA2BGR)
     img_bgr=enhance(img_bgr)
-    if segmentation: return seg_infer(model,img_bgr,conf,iou,max_det)
-    return det_infer(model,img_bgr,conf,iou,max_det)
+    if segmentation: return seg_infer(model,img_bgr,conf,iou,max_det,use_multiscale)
+    return det_infer(model,img_bgr,conf,iou,max_det,use_multiscale)
  
  
 # ══════════════════════════════════════════════════════════════════════════════
-# MODEL LOADING
+# MODEL LOADING  — lazy single-model cache (lower RAM, faster startup)
 # ══════════════════════════════════════════════════════════════════════════════
-@st.cache_resource(show_spinner="⚡ Loading AI models, please wait…")
-def load_models(det="yolo11l.pt", seg="yolo11l-seg.pt"):
+@st.cache_resource(show_spinner="⚡ Loading AI model, please wait…")
+def load_model(weights_path: str):
     try:
-        return YOLO(det), YOLO(seg)
+        return YOLO(weights_path)
     except Exception as e:
-        st.error(f"Model load failed: {e}"); st.stop()
+        st.error(f"Model load failed ({weights_path}): {e}"); st.stop()
  
  
 # ══════════════════════════════════════════════════════════════════════════════
@@ -558,6 +569,8 @@ def render_sidebar():
         st.markdown('<div class="sb-section">Detection Mode</div>', unsafe_allow_html=True)
         seg_on = st.checkbox("Enable segmentation masks", value=False,
             help="Draws a coloured shape around each detected object — great for seeing exactly where each one is, especially when objects overlap")
+        multi_on = st.checkbox("Multi-scale (640 + 1280)", value=True,
+            help="Runs both 640 and 1280 passes and fuses boxes with WBF. Uncheck for faster speed on video or CPU.")
         active = "Outline mode" if seg_on else "Box mode"
         active_file = "yolo11l-seg.pt" if seg_on else "yolo11l.pt"
         st.markdown(f"""
@@ -570,7 +583,7 @@ def render_sidebar():
         st.markdown('<div class="sb-section">Accuracy Controls</div>', unsafe_allow_html=True)
         conf = st.slider("Confidence", 0.10, 0.90, 0.35, 0.05,
             help="How sure the AI must be before labelling something. Lower = finds more objects (may include uncertain ones). Higher = only shows objects it is very confident about.")
-        iou  = st.slider("Duplicate removal(IoU/NMS)", 0.10, 0.90, 0.50, 0.05,
+        iou  = st.slider("Duplicate removal (IoU/NMS)", 0.10, 0.90, 0.50, 0.05,
             help="Controls how aggressively duplicate boxes are removed. Lower = removes more overlapping boxes. Higher = keeps more separate detections when objects are close together.")
         maxd = st.slider("Max objects to find", 10, 500, 200, 10,
             help="The maximum number of objects the AI will label in one image or frame. Increase this if you have a very busy scene with lots of objects.")
@@ -585,7 +598,7 @@ def render_sidebar():
           ✦ Detects 80 everyday object types
         </div>""", unsafe_allow_html=True)
  
-    return seg_on, conf, iou, maxd
+    return seg_on, conf, iou, maxd, active_file, multi_on
  
  
  
@@ -657,7 +670,7 @@ def render_results(dets, counts, ms):
 # ══════════════════════════════════════════════════════════════════════════════
 # IMAGE TAB
 # ══════════════════════════════════════════════════════════════════════════════
-def tab_image(mdet, mseg, seg, conf, iou, maxd):
+def tab_image(model, seg, conf, iou, maxd, multi_on):
     up = st.file_uploader(
         "Drop an image here or click to browse  ·  JPG  PNG  JPEG  WEBP",
         type=["jpg","png","jpeg","webp"], key="img_up",
@@ -674,28 +687,49 @@ def tab_image(mdet, mseg, seg, conf, iou, maxd):
  
     pil = Image.open(up).convert("RGB")
     bgr = cv2.cvtColor(np.array(pil), cv2.COLOR_RGB2BGR)
-    model = mseg if seg else mdet
  
     with st.spinner("Analysing your image…"):
         t0=time.perf_counter()
-        ann,counts,dets=run_inference(bgr,model,conf,iou,seg,maxd)
+        ann,counts,dets=run_inference(bgr,model,conf,iou,seg,maxd,multi_on)
         ms=(time.perf_counter()-t0)*1000
  
+    ann_rgb = cv2.cvtColor(ann,cv2.COLOR_BGR2RGB)
     col1,col2=st.columns(2,gap="medium")
     with col1:
         st.markdown('<div class="img-label"><span></span>Original</div>',unsafe_allow_html=True)
         st.image(pil, use_container_width=True)
     with col2:
         st.markdown('<div class="img-label"><span></span>Detected</div>',unsafe_allow_html=True)
-        st.image(cv2.cvtColor(ann,cv2.COLOR_BGR2RGB), use_container_width=True)
+        st.image(ann_rgb, use_container_width=True)
  
     render_results(dets,counts,ms)
+
+    # Export downloads
+    if dets:
+        stem = os.path.splitext(up.name)[0]
+        png_buf = io.BytesIO()
+        Image.fromarray(ann_rgb).save(png_buf, format="PNG")
+        json_data = json.dumps({"image": up.name, "inference_ms": round(ms, 1), "counts": counts, "detections": dets}, indent=2)
+        csv_buf = io.StringIO()
+        writer = csv.writer(csv_buf)
+        writer.writerow(["label", "confidence", "x1", "y1", "x2", "y2", "instance"])
+        for d in dets:
+            x1, y1, x2, y2 = d["bbox"]
+            writer.writerow([d["label"], round(d["confidence"], 4), x1, y1, x2, y2, d.get("instance", "")])
+
+        d1, d2, d3 = st.columns(3)
+        with d1:
+            st.download_button("⬇ Download PNG", png_buf.getvalue(), file_name=f"{stem}_detected.png", mime="image/png", use_container_width=True)
+        with d2:
+            st.download_button("⬇ Export JSON", json_data, file_name=f"{stem}_detections.json", mime="application/json", use_container_width=True)
+        with d3:
+            st.download_button("⬇ Export CSV", csv_buf.getvalue(), file_name=f"{stem}_detections.csv", mime="text/csv", use_container_width=True)
  
  
 # ══════════════════════════════════════════════════════════════════════════════
 # VIDEO TAB
 # ══════════════════════════════════════════════════════════════════════════════
-def tab_video(mdet, mseg, seg, conf, iou, maxd):
+def tab_video(model, seg, conf, iou, maxd, multi_on):
     up = st.file_uploader(
         "Drop a video here or click to browse  ·  MP4  AVI  MOV",
         type=["mp4","avi","mov"], key="vid_up",
@@ -712,9 +746,9 @@ def tab_video(mdet, mseg, seg, conf, iou, maxd):
  
     skip = st.slider("Process every Nth frame", 1, 8, 2, 1,
                      help="1 = checks every single frame (slowest, most accurate). 2–3 = good balance. 4+ = fast scan, may miss brief appearances.")
-    model = mseg if seg else mdet
  
-    with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as tmp:
+    suffix = os.path.splitext(up.name)[1] or ".mp4"
+    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
         tmp.write(up.read()); path=tmp.name
  
     cap=cv2.VideoCapture(path)
@@ -729,40 +763,43 @@ def tab_video(mdet, mseg, seg, conf, iou, maxd):
     stop_btn=st.button("⏹  Stop", key="vstop")
     fidx=0; cumul=defaultdict(int)
  
-    while cap.isOpened() and not stop_btn:
-        ret,frame=cap.read()
-        if not ret: break
-        fidx+=1
-        if fidx%skip!=0: continue
-        ann,cnts,_=run_inference(frame,model,conf,iou,seg,maxd)
-        for k,v in cnts.items(): cumul[k]+=v
-        fslot.image(cv2.cvtColor(ann,cv2.COLOR_BGR2RGB),use_container_width=True)
-        if total>0:
-            pct=min(fidx/total,1.0)
-            prog_slot.markdown(f"""
-            <div style="margin-bottom:0.8rem">
-              <div style="font-size:0.68rem;color:#475569;text-transform:uppercase;letter-spacing:1px;margin-bottom:4px">Scanning progress</div>
-              <div style="background:rgba(99,102,241,0.1);border-radius:4px;height:6px;overflow:hidden">
-                <div style="width:{pct*100:.1f}%;height:100%;background:linear-gradient(90deg,#6366f1,#c084fc);border-radius:4px;transition:width 0.3s"></div>
-              </div>
-              <div style="font-size:0.72rem;color:#6366f1;font-family:monospace;margin-top:3px">{fidx}/{total} frames</div>
+    try:
+        while cap.isOpened() and not stop_btn:
+            ret,frame=cap.read()
+            if not ret: break
+            fidx+=1
+            if fidx%skip!=0: continue
+            ann,cnts,_=run_inference(frame,model,conf,iou,seg,maxd,multi_on)
+            for k,v in cnts.items(): cumul[k]+=v
+            fslot.image(cv2.cvtColor(ann,cv2.COLOR_BGR2RGB),use_container_width=True)
+            if total>0:
+                pct=min(fidx/total,1.0)
+                prog_slot.markdown(f"""
+                <div style="margin-bottom:0.8rem">
+                  <div style="font-size:0.68rem;color:#475569;text-transform:uppercase;letter-spacing:1px;margin-bottom:4px">Scanning progress</div>
+                  <div style="background:rgba(99,102,241,0.1);border-radius:4px;height:6px;overflow:hidden">
+                    <div style="width:{pct*100:.1f}%;height:100%;background:linear-gradient(90deg,#6366f1,#c084fc);border-radius:4px;transition:width 0.3s"></div>
+                  </div>
+                  <div style="font-size:0.72rem;color:#6366f1;font-family:monospace;margin-top:3px">{fidx}/{total} frames</div>
+                </div>""", unsafe_allow_html=True)
+            rows="".join(f'<div class="live-stat-row"><span class="k">{o}</span><span class="v">{c}</span></div>'
+                         for o,c in sorted(cumul.items(),key=lambda x:-x[1])[:12])
+            stat_slot.markdown(f"""
+            <div class="live-stat">
+              <div class="live-stat-title">Objects spotted so far</div>
+              {rows}
             </div>""", unsafe_allow_html=True)
-        rows="".join(f'<div class="live-stat-row"><span class="k">{o}</span><span class="v">{c}</span></div>'
-                     for o,c in sorted(cumul.items(),key=lambda x:-x[1])[:12])
-        stat_slot.markdown(f"""
-        <div class="live-stat">
-          <div class="live-stat-title">Objects spotted so far</div>
-          {rows}
-        </div>""", unsafe_allow_html=True)
- 
-    cap.release(); os.unlink(path)
+    finally:
+        cap.release()
+        if os.path.exists(path):
+            os.unlink(path)
     st.success(f"✅  Done — scanned {fidx} frames")
  
  
 # ══════════════════════════════════════════════════════════════════════════════
 # WEBCAM TAB
 # ══════════════════════════════════════════════════════════════════════════════
-def tab_webcam(mdet, mseg, seg, conf, iou, maxd):
+def tab_webcam(model, seg, conf, iou, maxd, multi_on):
     st.info("📷  Live camera works when running this app on your own computer — not on the web version.")
  
     if "wc" not in st.session_state: st.session_state.wc=False
@@ -775,7 +812,6 @@ def tab_webcam(mdet, mseg, seg, conf, iou, maxd):
             st.session_state.wc=False
     if not st.session_state.wc: return
  
-    model=mseg if seg else mdet
     cap=cv2.VideoCapture(0)
     if not cap.isOpened():
         st.error("❌  Could not open camera — make sure it is connected and not being used by another app")
@@ -789,28 +825,30 @@ def tab_webcam(mdet, mseg, seg, conf, iou, maxd):
     with scol: sslot=st.empty()
     prev=time.time(); fc=0
  
-    while st.session_state.wc:
-        ret,frame=cap.read()
-        if not ret: break
-        ann,cnts,_=run_inference(frame,model,conf,iou,seg,maxd)
-        fc+=1; now=time.time()
-        if now-prev>=1.0:
-            fps_v=fc/(now-prev); fc=0; prev=now
-            cv2.putText(ann,f"FPS {fps_v:.1f}",(ann.shape[1]-130,28),
-                        cv2.FONT_HERSHEY_SIMPLEX,0.85,(0,200,255),2,cv2.LINE_AA)
-        fslot.image(cv2.cvtColor(ann,cv2.COLOR_BGR2RGB),use_container_width=True)
-        rows="".join(f'<div class="live-stat-row"><span class="k">{o}</span><span class="v">{c}</span></div>'
-                     for o,c in sorted(cnts.items(),key=lambda x:-x[1]))
-        sslot.markdown(f'<div class="live-stat"><div class="live-stat-title">Live counts</div>{rows}</div>',
-                       unsafe_allow_html=True)
-    cap.release(); sslot.empty()
+    try:
+        while st.session_state.wc:
+            ret,frame=cap.read()
+            if not ret: break
+            ann,cnts,_=run_inference(frame,model,conf,iou,seg,maxd,multi_on)
+            fc+=1; now=time.time()
+            if now-prev>=1.0:
+                fps_v=fc/(now-prev); fc=0; prev=now
+                cv2.putText(ann,f"FPS {fps_v:.1f}",(ann.shape[1]-130,28),
+                            cv2.FONT_HERSHEY_SIMPLEX,0.85,(0,200,255),2,cv2.LINE_AA)
+            fslot.image(cv2.cvtColor(ann,cv2.COLOR_BGR2RGB),use_container_width=True)
+            rows="".join(f'<div class="live-stat-row"><span class="k">{o}</span><span class="v">{c}</span></div>'
+                         for o,c in sorted(cnts.items(),key=lambda x:-x[1]))
+            sslot.markdown(f'<div class="live-stat"><div class="live-stat-title">Live counts</div>{rows}</div>',
+                           unsafe_allow_html=True)
+    finally:
+        cap.release(); sslot.empty()
  
  
 # ══════════════════════════════════════════════════════════════════════════════
 # MAIN
 # ══════════════════════════════════════════════════════════════════════════════
 def main():
-    seg,conf,iou,maxd=render_sidebar()
+    seg,conf,iou,maxd,active_file,multi_on=render_sidebar()
  
     # Hero
     st.markdown("""
@@ -827,12 +865,12 @@ def main():
       </div>
     </div>""", unsafe_allow_html=True)
  
-    mdet,mseg=load_models()
+    model=load_model(active_file)
  
     t_img,t_vid,t_cam=st.tabs(["📸  Image","🎬  Video","📷  Webcam"])
-    with t_img: tab_image(mdet,mseg,seg,conf,iou,maxd)
-    with t_vid: tab_video(mdet,mseg,seg,conf,iou,maxd)
-    with t_cam: tab_webcam(mdet,mseg,seg,conf,iou,maxd)
+    with t_img: tab_image(model,seg,conf,iou,maxd,multi_on)
+    with t_vid: tab_video(model,seg,conf,iou,maxd,multi_on)
+    with t_cam: tab_webcam(model,seg,conf,iou,maxd,multi_on)
  
 if __name__=="__main__":
     main()
