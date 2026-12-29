@@ -292,8 +292,9 @@ section[data-testid="stSidebar"] .stCheckbox [data-testid="stWidgetLabel"] p {
   letter-spacing: 0.1em !important;
   color: var(--muted) !important;
 }
-/* Real clickable circular + button */
+/* Real clickable circular + button (version-proof across Streamlit 1.35+ / Cloud latest) */
 [data-testid="stFileUploaderDropzone"] button {
+  position: relative !important;
   width: 72px !important;
   height: 72px !important;
   min-width: 72px !important;
@@ -306,20 +307,29 @@ section[data-testid="stSidebar"] .stCheckbox [data-testid="stWidgetLabel"] p {
   color: var(--cream) !important;
   font-size: 0 !important;
   line-height: 0 !important;
+  overflow: hidden !important;
   display: inline-flex !important;
   align-items: center !important;
   justify-content: center !important;
   cursor: pointer !important;
   transition: transform 220ms var(--ease), background-color 220ms var(--ease), border-color 220ms var(--ease) !important;
 }
+[data-testid="stFileUploaderDropzone"] button > * {
+  display: none !important;
+}
 [data-testid="stFileUploaderDropzone"] button::after {
   content: '+';
+  position: absolute !important;
+  inset: 0 !important;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: center !important;
   font-family: -apple-system, BlinkMacSystemFont, 'Helvetica Neue', Arial, sans-serif;
   font-size: 32px;
   font-weight: 300;
   line-height: 1;
   color: var(--cream);
-  margin-top: -2px;
+  margin: 0 !important;
 }
 [data-testid="stFileUploaderDropzone"] button:hover {
   background: var(--red) !important;
