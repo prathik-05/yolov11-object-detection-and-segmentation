@@ -611,6 +611,7 @@ def render_results(dets, counts, ms):
         return
  
     avg_conf = np.mean([d["confidence"] for d in dets])*100
+    time_str = f"{ms/1000:.1f}s" if ms >= 1000 else f"{ms:.0f}ms"
  
     # Metric cards
     st.markdown(f"""
@@ -632,20 +633,23 @@ def render_results(dets, counts, ms):
       </div>
       <div class="m-card">
         <div class="m-icon">⚡</div>
-        <div class="m-val">{ms:.0f}ms</div>
+        <div class="m-val">{time_str}</div>
         <div class="m-lbl">Time to analyse</div>
       </div>
     </div>""", unsafe_allow_html=True)
  
-    # Class pills
-    st.markdown('<div class="det-panel">', unsafe_allow_html=True)
-    st.markdown('<div class="det-panel-title">Detected classes</div>', unsafe_allow_html=True)
+    # Class pills (single st.markdown call so container wraps cleanly)
     pills = "".join(
         f'<div class="pill">{obj}<span class="pill-count">{cnt}</span></div>'
         for obj,cnt in sorted(counts.items(),key=lambda x:-x[1])
     )
-    st.markdown(f'<div class="pills-wrap">{pills}</div>', unsafe_allow_html=True)
-    st.markdown('</div>', unsafe_allow_html=True)
+    st.markdown(
+        f'<div class="det-panel">'
+        f'<div class="det-panel-title">Detected classes</div>'
+        f'<div class="pills-wrap">{pills}</div>'
+        f'</div>',
+        unsafe_allow_html=True,
+    )
  
     # Per-detection confidence bars
     with st.expander("How certain was the AI for each object?", expanded=False):
