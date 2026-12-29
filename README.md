@@ -1,3 +1,13 @@
+---
+title: VisionAI YOLOv11
+emoji: 🎯
+colorFrom: indigo
+colorTo: purple
+sdk: docker
+app_port: 8501
+pinned: false
+---
+
 # 🎯 YOLOv11 Real-Time Object Detection & Segmentation
 
 > **Production-grade** AI vision platform built with YOLOv11, OpenCV, and Streamlit.  
@@ -53,8 +63,8 @@ yolov11-object-detection/
 ### 1 — Clone
 
 ```bash
-git clone https://github.com/<your-username>/yolov11-object-detection.git
-cd yolov11-object-detection
+git clone https://github.com/prathik-05/yolov11-object-detection-and-segmentation.git
+cd yolov11-object-detection-and-segmentation
 ```
 
 ### 2 — Install dependencies
