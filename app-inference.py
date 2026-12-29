@@ -1,542 +1,534 @@
-"""
-Vision Studio — YOLOv11 Object Detection & Segmentation
-  • Multi-scale inference (640 + 1280) with Weighted Box Fusion
-  • CLAHE contrast pre-processing for hazy or low-light frames
-  • Per-instance segmentation masks with clean alpha blending
-  • Tri-color studio UI (charcoal, warm amber, verdigris teal)
-"""
- 
+"""YOLOv11 Object Detection & Segmentation — Streamlit app."""
+
+import csv
+import io
+import json
+import os
+import tempfile
+import time
+from collections import Counter, defaultdict
+
 import cv2
 import numpy as np
 import streamlit as st
+import torch
 from PIL import Image
 from ultralytics import YOLO
-import torch
-import time
-import logging
-from collections import Counter, defaultdict
-import io
-import json
-import csv
-import tempfile
-import os
- 
+
 torch.classes.__path__ = []
- 
-logging.basicConfig(level=logging.INFO,
-                    format="%(asctime)s [%(levelname)s] %(message)s")
-logger = logging.getLogger(__name__)
- 
-# ── Page config ────────────────────────────────────────────────────────────────
+
 st.set_page_config(
-    page_title="Vision Studio — YOLOv11",
-    page_icon="◐",
+    page_title="VISION — YOLOv11",
+    page_icon="○",
     layout="wide",
     initial_sidebar_state="expanded",
 )
 
 # ══════════════════════════════════════════════════════════════════════════════
-# UI THEME — Warm Studio Darkroom (Charcoal / Amber Copper / Verdigris Teal)
+# STYLES — Darkroom editorial (Times New Roman · Walnut / Bark / Cream / Ember)
 # ══════════════════════════════════════════════════════════════════════════════
-st.markdown("""
+st.markdown(
+    """
 <style>
-@import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&family=Instrument+Serif:ital@0;1&display=swap');
-
 :root {
-  --bg-canvas:   #111214;
-  --bg-surface:  #181A1E;
-  --bg-elevated: #1F2227;
-  --bg-sidebar:  #141619;
-  --border:      #282B31;
-  --border-soft: #212429;
-  --text-main:   #EDEAE4;
-  --text-muted:  #9C978E;
-  --text-dim:    #6E6A63;
-  --amber:       #D97736;
-  --amber-soft:  rgba(217, 119, 54, 0.14);
-  --amber-line:  rgba(217, 119, 54, 0.35);
-  --teal:        #4A9B8E;
-  --teal-soft:   rgba(74, 155, 142, 0.14);
-  --clay:        #C95D4B;
+  --bg:         #0C0908;
+  --bg-side:    #120E0D;
+  --surface:    #1B1413;
+  --surface-2:  #251B19;
+  --border:     rgba(247, 237, 230, 0.10);
+  --border-hi:  rgba(247, 237, 230, 0.22);
+  --cream:      #F7EDE6;
+  --sand:       #DFC7B0;
+  --red:        #E03A3E;
+  --red-deep:   #B3262E;
+  --red-soft:   rgba(224, 58, 62, 0.13);
+  --sage:       #8FAF8A;
+  --muted:      #9A8C84;
+  --serif:      'Times New Roman', Times, Georgia, serif;
+  --micro:      -apple-system, BlinkMacSystemFont, 'SF Pro Text', Arial, sans-serif;
+  --ease:       cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-/* Base */
-*, *::before, *::after { box-sizing: border-box; }
-html, body, .stApp, [data-testid="stAppViewContainer"], [data-testid="stHeader"] {
-  background-color: var(--bg-canvas) !important;
-  color: var(--text-main) !important;
-  font-family: 'DM Sans', -apple-system, BlinkMacSystemFont, sans-serif !important;
+@keyframes fadeIn {
+  from { opacity: 0; transform: translateY(6px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+
+*, *::before, *::after { box-sizing: border-box; box-shadow: none !important; }
+html, body, .stApp,
+[data-testid="stAppViewContainer"],
+[data-testid="stHeader"] {
+  background-color: var(--bg) !important;
+  color: var(--cream) !important;
+  font-family: var(--serif) !important;
+  -webkit-font-smoothing: antialiased;
 }
 .main .block-container {
-  padding: 2rem 2.4rem 3.5rem !important;
-  max-width: 1320px !important;
+  max-width: 1380px !important;
+  padding: 24px clamp(18px, 4vw, 56px) 56px !important;
 }
+::-webkit-scrollbar { width: 5px; height: 5px; }
+::-webkit-scrollbar-thumb { background: rgba(247, 237, 230, 0.14); border-radius: 9999px; }
 
-/* Scrollbar */
-::-webkit-scrollbar { width: 6px; height: 6px; }
-::-webkit-scrollbar-track { background: var(--bg-canvas); }
-::-webkit-scrollbar-thumb { background: #31353D; border-radius: 3px; }
-::-webkit-scrollbar-thumb:hover { background: var(--amber); }
-
-/* Editorial Masthead (no card box, no glow, pure typographic hierarchy) */
+/* Masthead */
 .masthead {
+  padding-bottom: 18px;
+  margin-bottom: 22px;
+  border-bottom: 1px solid var(--border);
+}
+.masthead-top {
   display: flex;
   justify-content: space-between;
-  align-items: flex-end;
-  gap: 1.5rem;
-  padding: 0 0 1.35rem 0;
-  margin-bottom: 1.65rem;
-  border-bottom: 1px solid var(--border);
-  flex-wrap: nowrap;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 14px;
+  flex-wrap: wrap;
 }
-.masthead > div:first-child { min-width: 0; }
-.masthead-eyebrow {
-  font-family: 'IBM Plex Mono', monospace;
-  font-size: 0.72rem;
-  letter-spacing: 0.14em;
+.wordmark {
+  font: 500 13px/1 var(--serif);
+  letter-spacing: 0.16em;
   text-transform: uppercase;
-  color: var(--amber);
-  margin-bottom: 0.4rem;
+  color: var(--sand);
 }
+.kicker {
+  font: 500 10px/1 var(--micro);
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.kicker b { color: var(--red); font-weight: 600; }
 .masthead h1 {
-  font-family: 'Instrument Serif', Georgia, serif !important;
-  font-size: 3rem !important;
-  font-weight: 400 !important;
-  line-height: 1.02 !important;
-  letter-spacing: -0.015em !important;
-  color: var(--text-main) !important;
+  font: 500 clamp(32px, 4.2vw, 52px)/0.94 var(--serif) !important;
+  text-transform: uppercase !important;
+  letter-spacing: -0.01em !important;
+  color: var(--cream) !important;
   margin: 0 !important;
   padding: 0 !important;
 }
-.masthead-sub {
-  font-size: 0.94rem;
-  color: var(--text-muted);
-  margin-top: 0.45rem;
-  max-width: 540px;
-  line-height: 1.5;
-}
+.masthead h1 .hl { color: var(--red); }
 .masthead-meta {
   display: flex;
-  gap: 1.15rem;
-  align-items: center;
-  padding-bottom: 0.35rem;
-  flex-shrink: 0;
-  white-space: nowrap;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 16px;
 }
-.meta-item {
-  font-family: 'IBM Plex Mono', monospace;
-  font-size: 0.72rem;
-  color: var(--text-dim);
-  letter-spacing: 0.04em;
+.meta {
+  font: 500 10px/1 var(--micro);
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 9999px;
+  padding: 6px 12px;
 }
-.meta-item strong {
-  color: var(--teal);
-  font-weight: 500;
-}
+.meta b { color: var(--sand); font-weight: 600; margin-left: 6px; }
+.meta b.ok { color: var(--sage); }
 
 /* Sidebar */
 section[data-testid="stSidebar"] {
-  background-color: var(--bg-sidebar) !important;
+  background: var(--bg-side) !important;
   border-right: 1px solid var(--border) !important;
 }
-section[data-testid="stSidebar"] > div { padding: 1.25rem 1.15rem !important; }
+section[data-testid="stSidebar"] > div { padding: 22px 18px !important; }
+section[data-testid="stSidebar"] [data-testid="stVerticalBlock"] { gap: 11px !important; }
 section[data-testid="stSidebar"] p,
-section[data-testid="stSidebar"] span,
-section[data-testid="stSidebar"] label { color: var(--text-muted) !important; }
-
-.sb-brand {
-  padding-bottom: 0.9rem;
-  margin-bottom: 0.9rem;
-  border-bottom: 1px solid var(--border);
+section[data-testid="stSidebar"] label,
+section[data-testid="stSidebar"] span:not([data-testid="stIconMaterial"]) {
+  font-family: var(--serif) !important;
+  color: var(--cream) !important;
 }
-.sb-brand-mark {
-  font-family: 'Instrument Serif', Georgia, serif;
-  font-size: 1.55rem;
-  color: var(--text-main) !important;
-  line-height: 1.1;
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
+/* Protect Material icon fonts from serif override and hide desktop collapse toggle */
+[data-testid="stIconMaterial"],
+.material-symbols-rounded {
+  font-family: 'Material Symbols Rounded' !important;
 }
-.sb-mark-dot {
-  width: 9px;
-  height: 9px;
-  border-radius: 50%;
-  background: var(--amber);
-  display: inline-block;
-  flex-shrink: 0;
+[data-testid="stSidebarCollapseButton"] {
+  display: none !important;
 }
-.sb-brand-sub {
-  font-family: 'IBM Plex Mono', monospace;
-  font-size: 0.68rem;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--text-dim) !important;
-  margin-top: 0.3rem;
-}
-
-.sb-section {
-  font-family: 'IBM Plex Mono', monospace;
-  font-size: 0.66rem;
-  font-weight: 500;
-  letter-spacing: 0.14em;
-  text-transform: uppercase;
-  color: var(--text-dim) !important;
-  margin: 0.95rem 0 0.45rem;
-  padding-bottom: 0.25rem;
-  border-bottom: 1px solid var(--border-soft);
-}
-
-.weights-readout {
-  background: var(--bg-surface);
-  border: 1px solid var(--border);
-  border-left: 3px solid var(--teal);
-  border-radius: 6px;
-  padding: 0.6rem 0.8rem;
-  margin: 0.55rem 0 0.3rem;
-}
-.weights-label {
-  font-family: 'IBM Plex Mono', monospace;
-  font-size: 0.6rem;
+.sb-brand { padding-bottom: 14px; border-bottom: 1px solid var(--border); }
+.sb-brand-name { font: 500 24px/1 var(--serif); letter-spacing: 0.06em; text-transform: uppercase; color: var(--cream); }
+.sb-brand-tag { font: 600 9px/1 var(--micro); letter-spacing: 0.12em; text-transform: uppercase; color: var(--red); margin-top: 6px; }
+.sb-sec {
+  font: 600 10px/1 var(--micro);
   letter-spacing: 0.12em;
   text-transform: uppercase;
-  color: var(--text-dim) !important;
+  color: var(--muted);
+  margin-top: 10px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border);
 }
-.weights-value {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 0.5rem;
-  font-family: 'IBM Plex Mono', monospace;
-  font-size: 0.78rem;
-  color: var(--text-main) !important;
-  margin-top: 0.2rem;
-  white-space: nowrap;
+.sb-foot {
+  font: 500 9px/1.55 var(--micro);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
 }
-.weights-mode {
-  font-size: 0.66rem;
-  letter-spacing: 0.04em;
-  color: var(--teal) !important;
-  background: var(--teal-soft);
-  border-radius: 3px;
-  padding: 0.12rem 0.4rem;
+section[data-testid="stSidebar"] [data-baseweb="select"] > div {
+  background: var(--surface) !important;
+  border: 1px solid var(--border) !important;
+  border-radius: 10px !important;
+  color: var(--cream) !important;
+  font: 500 12px/1 var(--micro) !important;
+  transition: border-color 180ms var(--ease) !important;
+}
+section[data-testid="stSidebar"] [data-baseweb="select"] > div:hover {
+  border-color: var(--border-hi) !important;
+}
+section[data-testid="stSidebar"] [data-baseweb="select"] svg { fill: var(--sand) !important; }
+div[data-testid="stSlider"] label, .stCheckbox label {
+  font: 500 11px/1.2 var(--micro) !important;
+  text-transform: uppercase !important;
+  letter-spacing: 0.05em !important;
+}
+section[data-testid="stSidebar"] .stCheckbox [data-testid="stWidgetLabel"] p {
+  font: 500 11px/1.2 var(--micro) !important;
+  letter-spacing: 0.04em !important;
+  white-space: nowrap !important;
 }
 
-.sb-notes {
-  font-size: 0.78rem;
-  color: var(--text-dim) !important;
-  line-height: 1.75;
-  margin-top: 0.3rem;
-}
-
-/* Tabs — crisp architectural underline */
+/* Tabs */
 .stTabs [data-baseweb="tab-list"] {
   background: transparent !important;
   border: none !important;
   border-bottom: 1px solid var(--border) !important;
-  border-radius: 0 !important;
   padding: 0 !important;
-  gap: 1.8rem !important;
+  gap: 28px !important;
 }
 .stTabs [data-baseweb="tab"] {
   background: transparent !important;
   border: none !important;
   border-bottom: 2px solid transparent !important;
   border-radius: 0 !important;
-  color: var(--text-dim) !important;
-  font-family: 'DM Sans', sans-serif !important;
-  font-size: 0.92rem !important;
-  font-weight: 500 !important;
-  padding: 0.65rem 0.1rem 0.75rem !important;
+  color: var(--muted) !important;
+  font: 500 13px/1 var(--serif) !important;
+  letter-spacing: 0.12em !important;
+  text-transform: uppercase !important;
+  padding: 10px 0 12px !important;
   margin-bottom: -1px !important;
-  transition: color 0.15s ease, border-color 0.15s ease !important;
+  transition: color 200ms var(--ease), border-color 200ms var(--ease) !important;
 }
-.stTabs [data-baseweb="tab"]:hover {
-  color: var(--text-main) !important;
-}
+.stTabs [data-baseweb="tab"]:hover { color: var(--cream) !important; }
 .stTabs [aria-selected="true"] {
-  background: transparent !important;
-  color: var(--text-main) !important;
-  border-bottom: 2px solid var(--amber) !important;
-  box-shadow: none !important;
+  color: var(--cream) !important;
+  border-bottom: 2px solid var(--red) !important;
 }
-[data-baseweb="tab-highlight"],
-[data-baseweb="tab-border"] { display: none !important; }
-.stTabs [data-baseweb="tab-panel"] { padding-top: 1.6rem !important; }
+[data-baseweb="tab-highlight"], [data-baseweb="tab-border"] { display: none !important; }
+.stTabs [data-baseweb="tab-panel"] { padding-top: 22px !important; }
 
-/* Upload zone — viewfinder aesthetic */
+/* Circular Apple-grade Upload Dropzone (native Streamlit file picker inside a circular + button) */
+.stFileUploader label {
+  font: 600 10px/1 var(--micro) !important;
+  letter-spacing: 0.12em !important;
+  text-transform: uppercase !important;
+  color: var(--muted) !important;
+  margin-bottom: 8px !important;
+}
 [data-testid="stFileUploaderDropzone"] {
-  background: var(--bg-surface) !important;
-  border: 1px dashed #3A3D45 !important;
-  border-radius: 8px !important;
-  padding: 1.25rem 1.4rem !important;
-  transition: border-color 0.2s ease, background-color 0.2s ease !important;
+  display: flex !important;
+  flex-direction: column !important;
+  align-items: center !important;
+  justify-content: center !important;
+  text-align: center !important;
+  gap: 16px !important;
+  height: auto !important;
+  min-height: 228px !important;
+  max-height: none !important;
+  overflow: visible !important;
+  background: var(--surface) !important;
+  border: 1px solid var(--border) !important;
+  border-radius: 20px !important;
+  padding: 40px 24px !important;
+  transition: border-color 240ms var(--ease), background-color 240ms var(--ease) !important;
+  animation: fadeIn 320ms var(--ease);
 }
 [data-testid="stFileUploaderDropzone"]:hover {
-  border-color: var(--amber) !important;
-  background: #1C1E22 !important;
+  border-color: rgba(224, 58, 62, 0.55) !important;
+  background: var(--surface-2) !important;
 }
-[data-testid="stFileUploaderDropzone"] span,
-[data-testid="stFileUploaderDropzone"] small { color: var(--text-muted) !important; }
-.stFileUploader label {
-  font-family: 'IBM Plex Mono', monospace !important;
-  font-size: 0.74rem !important;
-  letter-spacing: 0.06em !important;
+/* Wrapper <span> around the native Browse button -> place ABOVE instructions */
+[data-testid="stFileUploaderDropzone"] > span {
+  order: -1 !important;
+  display: flex !important;
+  justify-content: center !important;
+  align-items: center !important;
+  margin: 0 !important;
+}
+[data-testid="stFileUploaderDropzoneInstructions"] {
+  order: 1 !important;
+  display: flex !important;
+  flex-direction: column !important;
+  align-items: center !important;
+  margin: 0 !important;
+  gap: 0 !important;
+  width: 100% !important;
+}
+/* Hide Streamlit's default cloud icon wrapper */
+[data-testid="stFileUploaderDropzoneInstructions"] > span {
+  display: none !important;
+}
+[data-testid="stFileUploaderDropzoneInstructions"] > div {
+  display: flex !important;
+  flex-direction: column !important;
+  align-items: center !important;
+  gap: 6px !important;
+  margin: 0 !important;
+  text-align: center !important;
+}
+/* Primary line: "Drag and drop file here" */
+[data-testid="stFileUploaderDropzoneInstructions"] > div > span:first-child {
+  font: 500 clamp(18px, 2.1vw, 22px)/1.15 var(--serif) !important;
   text-transform: uppercase !important;
-  color: var(--text-dim) !important;
+  letter-spacing: 0.08em !important;
+  color: var(--cream) !important;
+}
+/* Secondary line: "Limit 200MB per file • JPG, PNG, JPEG, WEBP" (rendered as <span>, not <small>) */
+[data-testid="stFileUploaderDropzoneInstructions"] > div > span:last-child,
+[data-testid="stFileUploaderDropzoneInstructions"] small {
+  font: 500 10px/1.35 var(--micro) !important;
+  text-transform: uppercase !important;
+  letter-spacing: 0.1em !important;
+  color: var(--muted) !important;
+}
+/* Real clickable circular + button */
+[data-testid="stFileUploaderDropzone"] button {
+  width: 72px !important;
+  height: 72px !important;
+  min-width: 72px !important;
+  min-height: 72px !important;
+  padding: 0 !important;
+  margin: 0 !important;
+  border-radius: 50% !important;
+  background: var(--red-soft) !important;
+  border: 1.5px solid var(--red) !important;
+  color: var(--cream) !important;
+  font-size: 0 !important;
+  line-height: 0 !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  cursor: pointer !important;
+  transition: transform 220ms var(--ease), background-color 220ms var(--ease), border-color 220ms var(--ease) !important;
+}
+[data-testid="stFileUploaderDropzone"] button::after {
+  content: '+';
+  font-family: -apple-system, BlinkMacSystemFont, 'Helvetica Neue', Arial, sans-serif;
+  font-size: 32px;
+  font-weight: 300;
+  line-height: 1;
+  color: var(--cream);
+  margin-top: -2px;
+}
+[data-testid="stFileUploaderDropzone"] button:hover {
+  background: var(--red) !important;
+  border-color: var(--cream) !important;
+  transform: scale(1.06) !important;
+}
+[data-testid="stFileUploaderDropzone"] button:active {
+  transform: scale(0.96) !important;
 }
 
-/* Empty state frame */
-.empty-frame {
-  margin-top: 1.25rem;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--bg-surface);
-  padding: 3.4rem 1.5rem;
-  text-align: center;
-}
-.empty-title {
-  font-family: 'Instrument Serif', Georgia, serif;
-  font-size: 1.45rem;
-  color: var(--text-main);
-  margin-bottom: 0.35rem;
-}
-.empty-hint {
-  font-family: 'IBM Plex Mono', monospace;
-  font-size: 0.73rem;
-  color: var(--text-dim);
-  letter-spacing: 0.06em;
-}
-
-/* Buttons — crisp matte studio style */
-.stButton > button,
-.stDownloadButton > button {
-  background: var(--bg-elevated) !important;
+/* Segmented preview mode (Apple pill bar) */
+div[data-testid="stRadio"] > div[role="radiogroup"] {
+  display: inline-flex !important;
+  flex-direction: row !important;
+  background: var(--surface) !important;
   border: 1px solid var(--border) !important;
-  border-radius: 6px !important;
-  color: var(--text-main) !important;
-  font-family: 'DM Sans', sans-serif !important;
-  font-size: 0.84rem !important;
-  font-weight: 500 !important;
-  padding: 0.52rem 1rem !important;
-  box-shadow: none !important;
-  transition: border-color 0.15s ease, color 0.15s ease, background-color 0.15s ease !important;
+  border-radius: 9999px !important;
+  padding: 3px !important;
+  gap: 2px !important;
+  margin-bottom: 14px !important;
 }
-.stButton > button:hover,
-.stDownloadButton > button:hover {
-  border-color: var(--amber) !important;
+div[data-testid="stRadio"] > div[role="radiogroup"] label {
+  background: transparent !important;
+  border: none !important;
+  border-radius: 9999px !important;
+  padding: 7px 18px !important;
+  margin: 0 !important;
+  font: 500 11px/1 var(--serif) !important;
+  text-transform: uppercase !important;
+  letter-spacing: 0.08em !important;
+  color: var(--muted) !important;
+  transition: background-color 180ms var(--ease), color 180ms var(--ease) !important;
+}
+div[data-testid="stRadio"] > div[role="radiogroup"] label:has(input:checked) {
+  background: var(--red) !important;
+  color: var(--cream) !important;
+}
+div[data-testid="stRadio"] > div[role="radiogroup"] label > div:first-child { display: none !important; }
+
+/* Frames & Plates */
+.plate-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding-bottom: 6px;
+  margin-bottom: 10px;
+  border-bottom: 1px solid var(--border);
+}
+.plate-name { font: 500 11px/1 var(--serif); text-transform: uppercase; letter-spacing: 0.1em; color: var(--sand); }
+.plate-spec { font: 500 9px/1 var(--micro); text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); font-variant-numeric: tabular-nums; }
+[data-testid="stImage"] img { border-radius: 14px !important; border: 1px solid var(--border); }
+
+/* Buttons (filled Crimson pill for PNG; subtle rounded outlines for rest) */
+.stButton > button, .stDownloadButton > button {
+  background: var(--surface) !important;
+  border: 1px solid var(--border-hi) !important;
+  border-radius: 9999px !important;
+  color: var(--cream) !important;
+  font: 500 12px/1 var(--serif) !important;
+  text-transform: uppercase !important;
+  letter-spacing: 0.08em !important;
+  padding: 11px 22px !important;
+  min-height: 40px !important;
+  transition: background-color 200ms var(--ease), border-color 200ms var(--ease), transform 180ms var(--ease) !important;
+}
+.stButton > button:hover, .stDownloadButton > button:hover {
+  background: var(--surface-2) !important;
+  border-color: var(--cream) !important;
+  transform: translateY(-1px) !important;
+}
+.cta-primary .stDownloadButton > button {
+  background: var(--red) !important;
+  border: 1px solid var(--red) !important;
   color: #FFFFFF !important;
-  background: var(--amber-soft) !important;
-  transform: none !important;
 }
-.stDownloadButton > button:focus,
-.stButton > button:focus {
-  border-color: var(--amber) !important;
-  box-shadow: 0 0 0 2px var(--amber-soft) !important;
+.cta-primary .stDownloadButton > button:hover {
+  background: var(--red-deep) !important;
+  border-color: var(--red-deep) !important;
 }
 
-/* KPI strip — editorial hairline dividers */
+/* KPI Strip */
 .kpi-strip {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  background: var(--bg-surface);
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: 8px;
-  margin: 1.5rem 0 1rem;
+  border-radius: 16px;
+  margin-top: 24px;
   overflow: hidden;
+  animation: fadeIn 320ms var(--ease);
 }
 .kpi-cell {
-  padding: 1.15rem 1.35rem;
+  padding: 18px 16px;
   border-right: 1px solid var(--border);
+  transition: background-color 180ms var(--ease);
 }
 .kpi-cell:last-child { border-right: none; }
-.kpi-label {
-  font-family: 'IBM Plex Mono', monospace;
-  font-size: 0.66rem;
-  letter-spacing: 0.12em;
-  text-transform: uppercase;
-  color: var(--text-dim);
-  margin-bottom: 0.35rem;
-}
-.kpi-value {
-  font-family: 'IBM Plex Mono', monospace;
-  font-size: 1.75rem;
-  font-weight: 500;
-  color: var(--text-main);
-  line-height: 1.1;
-}
-.kpi-cell.accent-amber .kpi-value { color: var(--amber); }
-.kpi-cell.accent-teal .kpi-value { color: var(--teal); }
+.kpi-cell:hover { background: var(--surface-2); }
+.kpi-label { font: 600 9px/1 var(--micro); letter-spacing: 0.12em; text-transform: uppercase; color: var(--muted); margin-bottom: 9px; }
+.kpi-val { font: 500 clamp(24px, 2.5vw, 34px)/0.95 var(--serif); color: var(--cream); font-variant-numeric: tabular-nums; }
+.kpi-val.red { color: var(--red); }
+.kpi-val.sage { color: var(--sage); }
+.kpi-val.sand { color: var(--sand); }
+.kpi-unit { font: 500 9px/1 var(--micro); color: var(--muted); margin-left: 4px; text-transform: uppercase; }
 
-/* Detected classes panel */
-.class-panel {
-  background: var(--bg-surface);
+/* Distribution & Confidence Panels */
+.panel {
+  margin-top: 16px;
+  background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 1.15rem 1.35rem;
-  margin-bottom: 1rem;
+  border-radius: 16px;
+  padding: 20px 22px;
+  animation: fadeIn 360ms var(--ease);
 }
-.class-panel-title {
-  font-family: 'IBM Plex Mono', monospace;
-  font-size: 0.68rem;
-  letter-spacing: 0.12em;
-  text-transform: uppercase;
-  color: var(--text-dim);
-  margin-bottom: 0.85rem;
-}
-.tag-list { display: flex; flex-wrap: wrap; gap: 0.5rem; }
-.tag-item {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.5rem;
-  background: var(--bg-elevated);
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  padding: 0.34rem 0.7rem;
-  font-size: 0.82rem;
-  color: var(--text-main);
-}
-.tag-count {
-  font-family: 'IBM Plex Mono', monospace;
-  font-size: 0.74rem;
-  font-weight: 600;
-  color: var(--amber);
-}
-
-/* Confidence breakdown */
-.conf-row {
-  padding: 0.55rem 0;
-  border-bottom: 1px solid var(--border-soft);
-}
-.conf-row:last-child { border-bottom: none; }
-.conf-header {
+.panel-head {
   display: flex;
   justify-content: space-between;
-  align-items: baseline;
-  margin-bottom: 0.3rem;
-}
-.conf-name { font-size: 0.84rem; color: var(--text-main); }
-.conf-inst { font-family: 'IBM Plex Mono', monospace; font-size: 0.7rem; color: var(--text-dim); margin-left: 0.35rem; }
-.conf-pct  { font-family: 'IBM Plex Mono', monospace; font-size: 0.78rem; font-weight: 500; }
-.conf-track { height: 4px; background: var(--bg-elevated); border-radius: 2px; overflow: hidden; }
-.conf-fill  { height: 100%; border-radius: 2px; }
-
-/* Frame comparison labels */
-.frame-label {
-  font-family: 'IBM Plex Mono', monospace;
-  font-size: 0.68rem;
-  letter-spacing: 0.12em;
-  text-transform: uppercase;
-  color: var(--text-dim);
-  margin-bottom: 0.45rem;
-  display: flex;
   align-items: center;
-  gap: 0.45rem;
+  padding-bottom: 12px;
+  margin-bottom: 12px;
+  border-bottom: 1px solid var(--border);
 }
-.frame-label .dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--text-dim);
+.panel-title { font: 500 12px/1 var(--serif); letter-spacing: 0.1em; text-transform: uppercase; color: var(--sand); }
+.panel-meta { font: 600 9px/1 var(--micro); letter-spacing: 0.1em; text-transform: uppercase; color: var(--red); }
+.bar-row {
+  display: grid;
+  grid-template-columns: minmax(90px, 155px) 1fr 78px;
+  gap: 14px;
+  align-items: center;
+  padding: 7px 0;
+  border-bottom: 1px solid rgba(247, 237, 230, 0.05);
 }
-.frame-label.out .dot { background: var(--amber); }
+.bar-row:last-child { border-bottom: none; }
+.bar-name { font: 500 12px/1.2 var(--serif); text-transform: uppercase; color: var(--cream); letter-spacing: 0.04em; }
+.bar-inst { color: var(--red); margin-left: 6px; font-size: 10px; }
+.bar-track { height: 5px; background: rgba(247, 237, 230, 0.08); border-radius: 9999px; overflow: hidden; }
+.bar-fill { height: 100%; border-radius: 9999px; transition: width 360ms var(--ease); }
+.bar-stat { font: 500 12px/1 var(--serif); color: var(--sand); text-align: right; font-variant-numeric: tabular-nums; }
+.bar-stat em { font-style: normal; color: var(--muted); }
 
-/* Image frames */
-[data-testid="stImage"] img {
-  border-radius: 6px;
-  border: 1px solid var(--border);
-}
-
-/* Live video / camera stats */
-.stat-box {
-  background: var(--bg-surface);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 1rem;
-  margin-bottom: 0.75rem;
-}
-.stat-title {
-  font-family: 'IBM Plex Mono', monospace;
-  font-size: 0.65rem;
-  letter-spacing: 0.12em;
-  text-transform: uppercase;
-  color: var(--text-dim);
-  margin-bottom: 0.65rem;
-  padding-bottom: 0.35rem;
-  border-bottom: 1px solid var(--border-soft);
-}
-.stat-row {
+/* Video / Camera readouts */
+.live-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; margin-bottom: 12px; }
+.live-cell { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 12px; }
+.live-k { font: 600 8px/1 var(--micro); text-transform: uppercase; letter-spacing: 0.1em; color: var(--muted); }
+.live-v { font: 500 20px/1 var(--serif); color: var(--sage); margin-top: 6px; font-variant-numeric: tabular-nums; }
+.live-row {
   display: flex;
   justify-content: space-between;
-  padding: 0.25rem 0;
-  font-size: 0.82rem;
+  padding: 6px 0;
+  border-bottom: 1px solid rgba(247, 237, 230, 0.06);
+  font: 500 12px/1 var(--serif);
+  text-transform: uppercase;
 }
-.stat-row .k { color: var(--text-muted); }
-.stat-row .v { font-family: 'IBM Plex Mono', monospace; color: var(--amber); font-weight: 500; }
+.live-row:last-child { border-bottom: none; }
+.live-row span:last-child { color: var(--sand); font-variant-numeric: tabular-nums; }
+.prog-head { display: flex; justify-content: space-between; font: 600 9px/1 var(--micro); text-transform: uppercase; color: var(--sand); margin-bottom: 6px; }
+.prog-track { height: 4px; background: rgba(247, 237, 230, 0.08); border-radius: 9999px; overflow: hidden; margin-bottom: 12px; }
+.prog-fill { height: 100%; background: var(--red); border-radius: 9999px; transition: width 180ms linear; }
 
-/* Sliders & checkboxes */
-div[data-testid="stSlider"] label {
-  font-size: 0.82rem !important;
-  color: var(--text-muted) !important;
+.export-label {
+  font: 600 10px/1 var(--micro);
+  text-transform: uppercase;
+  letter-spacing: 0.12em;
+  color: var(--muted);
+  margin: 22px 0 10px;
 }
-.stSlider [role="slider"] {
-  background-color: var(--amber) !important;
-  border-color: var(--amber) !important;
-}
-.stSlider [data-baseweb="slider"] > div > div > div:nth-child(2) {
-  background-color: var(--amber) !important;
-}
-.stCheckbox label { color: var(--text-main) !important; font-size: 0.86rem !important; }
 
-/* Expander */
+/* Expander, Alerts & Chrome */
 [data-testid="stExpander"] {
-  background: var(--bg-surface) !important;
+  background: var(--surface) !important;
   border: 1px solid var(--border) !important;
-  border-radius: 8px !important;
+  border-radius: 14px !important;
+  margin-top: 16px !important;
 }
 [data-testid="stExpander"] summary {
-  font-size: 0.84rem !important;
-  color: var(--text-muted) !important;
+  font: 500 12px/1 var(--serif) !important;
+  text-transform: uppercase !important;
+  letter-spacing: 0.08em !important;
+  color: var(--sand) !important;
 }
-
-/* Alerts */
 .stAlert {
-  border-radius: 6px !important;
+  background: var(--surface) !important;
   border: 1px solid var(--border) !important;
-  background: var(--bg-surface) !important;
-  color: var(--text-main) !important;
+  border-radius: 14px !important;
+  color: var(--cream) !important;
+  font-family: var(--serif) !important;
 }
-
-/* Export divider label */
-.export-label {
-  font-family: 'IBM Plex Mono', monospace;
-  font-size: 0.66rem;
-  letter-spacing: 0.12em;
-  text-transform: uppercase;
-  color: var(--text-dim);
-  margin: 1.15rem 0 0.5rem;
-}
-
-/* Responsive KPI grid */
-@media (max-width: 900px) {
-  .masthead { flex-wrap: wrap; }
-}
-@media (max-width: 780px) {
-  .kpi-strip { grid-template-columns: repeat(2, 1fr); }
+@media (max-width: 1024px) {
+  .kpi-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .kpi-cell { border-bottom: 1px solid var(--border); }
-  .masthead h1 { font-size: 2.25rem !important; }
 }
-
-/* Hide default Streamlit chrome */
-#MainMenu, footer, .stDeployButton, [data-testid="stAppDeployButton"] { display: none !important; visibility: hidden !important; }
+@media (max-width: 640px) {
+  .main .block-container { padding: 14px 14px 40px !important; }
+  .kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .bar-row { grid-template-columns: minmax(72px, 110px) 1fr 64px; gap: 8px; }
+  .stTabs [data-baseweb="tab-list"] { gap: 18px !important; }
+  [data-testid="stFileUploaderDropzone"] button { width: 68px !important; min-width: 68px !important; height: 68px !important; min-height: 68px !important; }
+}
+#MainMenu, footer, .stDeployButton,
+[data-testid="stAppDeployButton"],
+.viewerBadge_container__1QSob { display: none !important; visibility: hidden !important; }
 header[data-testid="stHeader"] { background: transparent !important; }
-.viewerBadge_container__1QSob { display: none !important; }
 </style>
-""", unsafe_allow_html=True)
- 
- 
+""",
+    unsafe_allow_html=True,
+)
+
 # ══════════════════════════════════════════════════════════════════════════════
-# CONSTANTS
+# CONSTANTS & INFERENCE
 # ══════════════════════════════════════════════════════════════════════════════
 COCO_CLASSES = [
     "person","bicycle","car","motorcycle","airplane","bus","train","truck",
@@ -552,492 +544,457 @@ COCO_CLASSES = [
     "refrigerator","book","clock","vase","scissors","teddy bear",
     "hair drier","toothbrush",
 ]
- 
-# 20 visually distinct BGR instance colours
-_INSTANCE_PALETTE = [
-    (255,56,56),(255,157,151),(255,112,31),(255,178,29),(207,210,49),
-    (72,249,10),(146,204,23),(61,219,134),(26,147,52),(0,212,187),
-    (44,153,168),(0,194,255),(52,69,147),(100,115,255),(0,24,236),
-    (132,56,255),(82,0,133),(203,56,255),(255,149,200),(255,55,199),
+
+MODEL_CATALOG = {
+    "YOLOv11-L · Accurate": "yolo11l",
+    "YOLOv11-M · Balanced": "yolo11m",
+    "YOLOv11-S · Fast": "yolo11s",
+    "YOLOv11-N · Fastest": "yolo11n",
+}
+
+# BGR palette matching dark editorial + crimson accent
+_PALETTE = [
+    (62, 58, 224), (138, 175, 143), (176, 199, 223),
+    (230, 237, 247), (132, 140, 154), (72, 92, 198),
 ]
-def instance_color(idx): return _INSTANCE_PALETTE[idx % len(_INSTANCE_PALETTE)]
- 
-_CLASS_COLORS: dict = {}
-def class_color(cls_id):
-    if cls_id not in _CLASS_COLORS:
-        rng = np.random.default_rng(42 + cls_id)
-        _CLASS_COLORS[cls_id] = tuple(int(c) for c in rng.integers(80,230,size=3))
-    return _CLASS_COLORS[cls_id]
- 
- 
-# ══════════════════════════════════════════════════════════════════════════════
-# PRE-PROCESSING  — CLAHE in LAB space
-# ══════════════════════════════════════════════════════════════════════════════
+
+
+def _color(idx: int):
+    return _PALETTE[idx % len(_PALETTE)]
+
+
+def _label(cls_id: int) -> str:
+    return COCO_CLASSES[cls_id] if cls_id < len(COCO_CLASSES) else f"cls_{cls_id}"
+
+
 def enhance(bgr: np.ndarray) -> np.ndarray:
-    """Lift contrast in low-light / hazy / overcast frames. No-op if already bright."""
-    if float(np.mean(bgr)) > 145:
+    """CLAHE lift for dark/hazy frames; downsampled mean check skips bright frames fast."""
+    if float(bgr[::4, ::4].mean()) > 145:
         return bgr
     lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
     l, a, b = cv2.split(lab)
-    l = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8,8)).apply(l)
-    return cv2.cvtColor(cv2.merge([l,a,b]), cv2.COLOR_LAB2BGR)
- 
- 
-# ══════════════════════════════════════════════════════════════════════════════
-# WEIGHTED BOX FUSION  — pure numpy, no extra dependency
-# ══════════════════════════════════════════════════════════════════════════════
-def _iou(b1, b2):
-    xi1,yi1 = max(b1[0],b2[0]),max(b1[1],b2[1])
-    xi2,yi2 = min(b1[2],b2[2]),min(b1[3],b2[3])
-    inter = max(0,xi2-xi1)*max(0,yi2-yi1)
-    return inter/(((b1[2]-b1[0])*(b1[3]-b1[1]))+((b2[2]-b2[0])*(b2[3]-b2[1]))-inter+1e-6)
- 
+    l = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(l)
+    return cv2.cvtColor(cv2.merge([l, a, b]), cv2.COLOR_LAB2BGR)
+
+
+def _iou(b1, b2) -> float:
+    xi1, yi1 = max(b1[0], b2[0]), max(b1[1], b2[1])
+    xi2, yi2 = min(b1[2], b2[2]), min(b1[3], b2[3])
+    inter = max(0, xi2 - xi1) * max(0, yi2 - yi1)
+    a1 = (b1[2] - b1[0]) * (b1[3] - b1[1])
+    a2 = (b2[2] - b2[0]) * (b2[3] - b2[1])
+    return inter / (a1 + a2 - inter + 1e-6)
+
+
 def wbf(boxes_list, scores_list, labels_list, iou_thr=0.55):
-    all_b,all_s,all_l = [],[],[]
-    for bx,sc,lb in zip(boxes_list,scores_list,labels_list):
-        for b,s,l in zip(bx,sc,lb):
-            if s>0.0001: all_b.append(b); all_s.append(s); all_l.append(l)
+    all_b, all_s, all_l = [], [], []
+    for bx, sc, lb in zip(boxes_list, scores_list, labels_list):
+        for b, s, l in zip(bx, sc, lb):
+            if s > 0.0001:
+                all_b.append(b)
+                all_s.append(s)
+                all_l.append(l)
     if not all_b:
-        return np.empty((0,4)),np.empty(0),np.empty(0,dtype=int)
-    all_b=np.array(all_b,float); all_s=np.array(all_s); all_l=np.array(all_l,int)
-    order=np.argsort(-all_s); used=np.zeros(len(all_b),bool)
-    fb,fs,fl=[],[],[]
+        return np.empty((0, 4)), np.empty(0), np.empty(0, dtype=int)
+    all_b = np.array(all_b, float)
+    all_s = np.array(all_s)
+    all_l = np.array(all_l, int)
+    order = np.argsort(-all_s)
+    used = np.zeros(len(all_b), bool)
+    fb, fs, fl = [], [], []
     for i in order:
-        if used[i]: continue
-        cb,cs=[all_b[i]],[all_s[i]]; used[i]=True
+        if used[i]:
+            continue
+        cb, cs = [all_b[i]], [all_s[i]]
+        used[i] = True
         for j in order:
-            if used[j] or all_l[j]!=all_l[i]: continue
-            if _iou(all_b[i],all_b[j])>=iou_thr:
-                cb.append(all_b[j]); cs.append(all_s[j]); used[j]=True
-        w=np.array(cs); w/=w.sum()
-        fb.append(np.average(cb,axis=0,weights=w))
-        fs.append(np.mean(cs)); fl.append(all_l[i])
-    return np.array(fb),np.array(fs),np.array(fl,dtype=int)
- 
- 
-# ══════════════════════════════════════════════════════════════════════════════
-# MULTI-SCALE INFERENCE  — 640 + 1280 always, fused with WBF
-# ══════════════════════════════════════════════════════════════════════════════
+            if not used[j] and all_l[j] == all_l[i] and _iou(all_b[i], all_b[j]) >= iou_thr:
+                cb.append(all_b[j])
+                cs.append(all_s[j])
+                used[j] = True
+        w = np.array(cs)
+        fb.append(np.average(cb, axis=0, weights=w / w.sum()))
+        fs.append(float(np.mean(cs)))
+        fl.append(all_l[i])
+    return np.array(fb), np.array(fs), np.array(fl, dtype=int)
+
+
 def _single(model, img, conf, iou, max_det, sz=640):
     r = model(img, conf=conf, iou=iou, max_det=max_det, imgsz=sz, verbose=False)[0]
-    if r.boxes is None or len(r.boxes)==0:
-        return np.empty((0,4)),np.empty(0),np.empty(0,dtype=int)
-    return (r.boxes.xyxy.cpu().numpy(),
-            r.boxes.conf.cpu().numpy(),
-            r.boxes.cls.cpu().numpy().astype(int))
- 
-def multiscale(model, img, conf, iou, max_det):
-    b1,s1,l1 = _single(model, img, conf, iou, max_det, 640)
-    b2,s2,l2 = _single(model, img, conf, iou, max_det, 1280)
-    return wbf([b1,b2],[s1,s2],[l1,l2])
- 
- 
-# ══════════════════════════════════════════════════════════════════════════════
-# DRAW HELPERS
-# ══════════════════════════════════════════════════════════════════════════════
-def _draw_box(img, x1,y1,x2,y2, color, label):
-    cv2.rectangle(img,(x1,y1),(x2,y2),color,2)
-    (tw,th),_=cv2.getTextSize(label,cv2.FONT_HERSHEY_SIMPLEX,0.56,1)
-    cv2.rectangle(img,(x1,y1-th-8),(x1+tw+6,y1),color,-1)
-    cv2.putText(img,label,(x1+3,y1-4),cv2.FONT_HERSHEY_SIMPLEX,0.56,(255,255,255),1,cv2.LINE_AA)
- 
+    if r.boxes is None or len(r.boxes) == 0:
+        return np.empty((0, 4)), np.empty(0), np.empty(0, dtype=int)
+    return (
+        r.boxes.xyxy.cpu().numpy(),
+        r.boxes.conf.cpu().numpy(),
+        r.boxes.cls.cpu().numpy().astype(int),
+    )
+
+
+def _draw_box(img, x1, y1, x2, y2, color, text):
+    h, w = img.shape[:2]
+    thick = max(2, int(round(min(h, w) / 420)))
+    scale = max(0.46, min(0.68, min(h, w) / 1180))
+    text = text.upper()
+    cv2.rectangle(img, (x1, y1), (x2, y2), color, thick, cv2.LINE_AA)
+    (tw, th), base = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, scale, 1)
+    ly1 = max(0, y1 - th - 8)
+    ly2 = ly1 + th + 8
+    cv2.rectangle(img, (x1, ly1), (min(w, x1 + tw + 12), ly2), (4, 9, 16), -1)
+    cv2.rectangle(img, (x1, ly1), (min(w, x1 + tw + 12), ly2), color, 1, cv2.LINE_AA)
+    cv2.putText(img, text, (x1 + 6, ly2 - 4 - base // 2), cv2.FONT_HERSHEY_SIMPLEX, scale, (215, 237, 255), 1, cv2.LINE_AA)
+
+
 def _hud(img, counts):
-    y=28
-    for obj,cnt in sorted(counts.items(),key=lambda x:-x[1]):
-        cv2.putText(img,f"  {obj}: {cnt}",(10,y),cv2.FONT_HERSHEY_SIMPLEX,0.62,(0,255,100),2,cv2.LINE_AA)
-        y+=24
- 
- 
-# ══════════════════════════════════════════════════════════════════════════════
-# SEGMENTATION INFERENCE
-# ══════════════════════════════════════════════════════════════════════════════
-def seg_infer(model, img_bgr, conf, iou, max_det, use_multiscale=True):
-    h,w = img_bgr.shape[:2]
+    if not counts:
+        return
+    lines = [f"{k.upper()}  {v}" for k, v in sorted(counts.items(), key=lambda x: -x[1])[:6]]
+    bw = max(cv2.getTextSize(t, cv2.FONT_HERSHEY_SIMPLEX, 0.46, 1)[0][0] for t in lines) + 20
+    bh = len(lines) * 20 + 10
+    ov = img.copy()
+    cv2.rectangle(ov, (12, 12), (12 + bw, 12 + bh), (4, 9, 16), -1)
+    cv2.addWeighted(ov, 0.78, img, 0.22, 0, img)
+    cv2.rectangle(img, (12, 12), (12 + bw, 12 + bh), (46, 55, 64), 1, cv2.LINE_AA)
+    for idx, t in enumerate(lines):
+        cv2.putText(img, t, (22, 28 + idx * 20), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (215, 237, 255), 1, cv2.LINE_AA)
+
+
+def run_inference(img_bgr, model, conf=0.35, iou=0.50, segmentation=False, max_det=200, use_multiscale=True):
+    if img_bgr.ndim == 2:
+        img_bgr = cv2.cvtColor(img_bgr, cv2.COLOR_GRAY2BGR)
+    elif img_bgr.shape[2] == 4:
+        img_bgr = cv2.cvtColor(img_bgr, cv2.COLOR_RGBA2BGR)
+    img_bgr = enhance(img_bgr)
+    h, w = img_bgr.shape[:2]
     ann = img_bgr.copy()
-    dets,labels=[],[]
-    sz = 1280 if use_multiscale else 640
-    r = model(img_bgr, conf=conf, iou=iou, max_det=max_det, imgsz=sz, verbose=False)[0]
-    if r.boxes is None or len(r.boxes)==0: return ann,{},[]
-    boxes,masks=r.boxes,r.masks
-    if masks is not None:
-        ov=ann.copy()
-        for i,mt in enumerate(masks.data):
-            col=instance_color(i)
-            m=cv2.resize(mt.cpu().numpy(),(w,h),interpolation=cv2.INTER_LINEAR)
-            bin_m=(m>0.35).astype(np.uint8)
-            colored=np.zeros_like(ann,dtype=np.uint8)
-            for c,v in enumerate(col): colored[:,:,c]=bin_m*v
-            ov=cv2.addWeighted(ov,1.0,colored,0.48,0)
-            cnts,_=cv2.findContours(bin_m,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)
-            cv2.drawContours(ov,cnts,-1,col,2)
-        ann=ov
-    for i,box in enumerate(boxes):
-        x1,y1,x2,y2=map(int,box.xyxy[0])
-        cf=float(box.conf[0]); cls=int(box.cls[0])
-        lbl=COCO_CLASSES[cls] if cls<len(COCO_CLASSES) else f"cls_{cls}"
-        _draw_box(ann,x1,y1,x2,y2,instance_color(i),f"#{i+1} {lbl} {cf*100:.1f}%")
-        labels.append(lbl)
-        dets.append({"label":lbl,"confidence":cf,"bbox":(x1,y1,x2,y2),"instance":i+1})
-    counts=dict(Counter(labels))
-    _hud(ann,counts)
-    return ann,counts,dets
- 
- 
-# ══════════════════════════════════════════════════════════════════════════════
-# DETECTION INFERENCE
-# ══════════════════════════════════════════════════════════════════════════════
-def det_infer(model, img_bgr, conf, iou, max_det, use_multiscale=True):
-    h,w=img_bgr.shape[:2]
-    ann=img_bgr.copy()
-    dets,labels=[],[]
-    if use_multiscale:
-        fb,fs,fl=multiscale(model,img_bgr,conf,iou,max_det)
+    dets, labels = [], []
+
+    if segmentation:
+        r = model(img_bgr, conf=conf, iou=iou, max_det=max_det, imgsz=1280 if use_multiscale else 640, verbose=False)[0]
+        if r.boxes is None or len(r.boxes) == 0:
+            return ann, {}, []
+        if r.masks is not None:
+            # Blend all masks in one pass instead of copying the full frame per mask
+            overlay = np.zeros_like(ann)
+            mask_any = np.zeros((h, w), dtype=bool)
+            for i, mt in enumerate(r.masks.data):
+                col = _color(i)
+                m = cv2.resize(mt.cpu().numpy(), (w, h), interpolation=cv2.INTER_LINEAR) > 0.35
+                overlay[m] = col
+                mask_any |= m
+                cnts, _ = cv2.findContours(m.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                cv2.drawContours(ann, cnts, -1, col, 2, cv2.LINE_AA)
+            blended = cv2.addWeighted(ann, 0.60, overlay, 0.40, 0)
+            ann[mask_any] = blended[mask_any]
+        for i, box in enumerate(r.boxes):
+            x1, y1, x2, y2 = map(int, box.xyxy[0])
+            cf, cls = float(box.conf[0]), int(box.cls[0])
+            lbl = _label(cls)
+            _draw_box(ann, x1, y1, x2, y2, _color(i), f"#{i + 1} {lbl} {cf * 100:.0f}%")
+            labels.append(lbl)
+            dets.append({"label": lbl, "confidence": cf, "bbox": (x1, y1, x2, y2), "instance": i + 1})
     else:
-        fb,fs,fl=_single(model,img_bgr,conf,iou,max_det,640)
-    for box,score,cls_id in zip(fb,fs,fl):
-        x1,y1,x2,y2=map(int,box)
-        x1,y1=max(0,x1),max(0,y1); x2,y2=min(w,x2),min(h,y2)
-        if x2<=x1 or y2<=y1: continue
-        lbl=COCO_CLASSES[cls_id] if cls_id<len(COCO_CLASSES) else f"cls_{cls_id}"
-        col=class_color(cls_id)
-        _draw_box(ann,x1,y1,x2,y2,col,f"{lbl} {score*100:.1f}%")
-        labels.append(lbl)
-        dets.append({"label":lbl,"confidence":float(score),"bbox":(x1,y1,x2,y2)})
-    counts=dict(Counter(labels))
-    _hud(ann,counts)
-    return ann,counts,dets
- 
- 
-# ══════════════════════════════════════════════════════════════════════════════
-# UNIFIED RUN INFERENCE
-# ══════════════════════════════════════════════════════════════════════════════
-def run_inference(img_bgr, model, conf=0.35, iou=0.45, segmentation=False, max_det=200, use_multiscale=True):
-    if img_bgr.ndim==2: img_bgr=cv2.cvtColor(img_bgr,cv2.COLOR_GRAY2BGR)
-    elif img_bgr.shape[2]==4: img_bgr=cv2.cvtColor(img_bgr,cv2.COLOR_RGBA2BGR)
-    img_bgr=enhance(img_bgr)
-    if segmentation: return seg_infer(model,img_bgr,conf,iou,max_det,use_multiscale)
-    return det_infer(model,img_bgr,conf,iou,max_det,use_multiscale)
- 
- 
-# ══════════════════════════════════════════════════════════════════════════════
-# MODEL LOADING  — lazy single-model cache (lower RAM, faster startup)
-# ══════════════════════════════════════════════════════════════════════════════
-@st.cache_resource(show_spinner="Loading model weights…")
+        if use_multiscale:
+            b1, s1, l1 = _single(model, img_bgr, conf, iou, max_det, 640)
+            b2, s2, l2 = _single(model, img_bgr, conf, iou, max_det, 1280)
+            fb, fs, fl = wbf([b1, b2], [s1, s2], [l1, l2])
+        else:
+            fb, fs, fl = _single(model, img_bgr, conf, iou, max_det, 640)
+        for box, score, cls_id in zip(fb, fs, fl):
+            x1, y1, x2, y2 = max(0, int(box[0])), max(0, int(box[1])), min(w, int(box[2])), min(h, int(box[3]))
+            if x2 <= x1 or y2 <= y1:
+                continue
+            lbl = _label(int(cls_id))
+            _draw_box(ann, x1, y1, x2, y2, _color(int(cls_id)), f"{lbl} {score * 100:.0f}%")
+            labels.append(lbl)
+            dets.append({"label": lbl, "confidence": float(score), "bbox": (x1, y1, x2, y2)})
+
+    counts = dict(Counter(labels))
+    _hud(ann, counts)
+    return ann, counts, dets
+
+
+@st.cache_resource(max_entries=1, show_spinner="LOADING MODEL…")
 def load_model(weights_path: str):
     try:
         return YOLO(weights_path)
     except Exception as e:
-        st.error(f"Model load failed ({weights_path}): {e}"); st.stop()
- 
- 
+        st.error(f"Could not load {weights_path}: {e}")
+        st.stop()
+
+
 # ══════════════════════════════════════════════════════════════════════════════
-# SIDEBAR
+# UI SECTIONS
 # ══════════════════════════════════════════════════════════════════════════════
 def render_sidebar():
     with st.sidebar:
-        st.markdown("""
-        <div class="sb-brand">
-          <div class="sb-brand-mark"><span class="sb-mark-dot"></span>Vision Studio</div>
-          <div class="sb-brand-sub">YOLOv11 Detection Suite</div>
-        </div>""", unsafe_allow_html=True)
- 
-        st.markdown('<div class="sb-section">Mode</div>', unsafe_allow_html=True)
-        seg_on = st.checkbox("Segmentation masks", value=False,
-            help="Overlays per-instance polygon masks around each detected object.")
-        multi_on = st.checkbox("Multi-scale (640 + 1280)", value=True,
-            help="Runs 640 and 1280 inference fused with WBF. Disable for faster CPU or video scans.")
-        active = "Seg" if seg_on else "Det"
-        active_file = "yolo11l-seg.pt" if seg_on else "yolo11l.pt"
-        st.markdown(f"""
-        <div class="weights-readout">
-          <div class="weights-label">Active weights</div>
-          <div class="weights-value"><span>{active_file}</span><span class="weights-mode">{active}</span></div>
-        </div>""", unsafe_allow_html=True)
- 
-        st.markdown('<div class="sb-section">Thresholds</div>', unsafe_allow_html=True)
-        conf = st.slider("Confidence threshold", 0.10, 0.90, 0.35, 0.05,
-            help="Minimum score required to keep a detection.")
-        iou  = st.slider("Overlap threshold (IoU)", 0.10, 0.90, 0.50, 0.05,
-            help="Controls duplicate box suppression for nearby objects.")
-        maxd = st.slider("Max detections", 10, 500, 200, 10,
-            help="Upper limit on objects returned per frame.")
- 
-        st.markdown('<div class="sb-section">Pipeline</div>', unsafe_allow_html=True)
-        st.markdown("""
-        <div class="sb-notes">
-          Dual-scale 640 / 1280 inference<br>
-          Weighted Box Fusion merging<br>
-          CLAHE low-light contrast lift<br>
-          80 COCO object categories
-        </div>""", unsafe_allow_html=True)
- 
-    return seg_on, conf, iou, maxd, active_file, multi_on
- 
- 
- 
-# ══════════════════════════════════════════════════════════════════════════════
-# RESULTS PANEL
-# ══════════════════════════════════════════════════════════════════════════════
+        st.markdown(
+            '<div class="sb-brand"><div class="sb-brand-name">VISION</div>'
+            '<div class="sb-brand-tag">YOLOV11 · DET &amp; SEG</div></div>',
+            unsafe_allow_html=True,
+        )
+        st.markdown('<div class="sb-sec">MODEL</div>', unsafe_allow_html=True)
+        model_label = st.selectbox("MODEL", list(MODEL_CATALOG), index=0, label_visibility="collapsed")
+        seg_on = st.checkbox("SEGMENTATION MASKS", value=False)
+        multi_on = st.checkbox("MULTI-SCALE (640 + 1280)", value=True)
+        base = MODEL_CATALOG[model_label]
+        active_file = f"{base}-seg.pt" if seg_on else f"{base}.pt"
+        st.markdown('<div class="sb-sec">CONTROLS</div>', unsafe_allow_html=True)
+        conf = st.slider("CONFIDENCE", 0.10, 0.90, 0.35, 0.05)
+        iou = st.slider("IOU THRESHOLD", 0.10, 0.90, 0.50, 0.05)
+        maxd = st.slider("MAX DETECTIONS", 10, 500, 200, 10)
+        st.markdown('<div class="sb-foot">* YOLOV11 · CLAHE · WBF<br>* 80 COCO · 1-MODEL CACHE</div>', unsafe_allow_html=True)
+    return seg_on, conf, iou, maxd, active_file, multi_on, base
+
+
 def render_results(dets, counts, ms):
     if not dets:
-        st.warning("No objects found above the current confidence threshold. Lower the threshold or try another image.")
+        st.warning("NO DETECTIONS FOUND. TRY LOWERING CONFIDENCE.")
         return
- 
-    avg_conf = np.mean([d["confidence"] for d in dets])*100
-    time_str = f"{ms/1000:.1f}s" if ms >= 1000 else f"{ms:.0f}ms"
- 
-    st.markdown(f"""
-    <div class="kpi-strip">
-      <div class="kpi-cell accent-amber">
-        <div class="kpi-label">Detections</div>
-        <div class="kpi-value">{len(dets)}</div>
-      </div>
-      <div class="kpi-cell">
-        <div class="kpi-label">Unique classes</div>
-        <div class="kpi-value">{len(counts)}</div>
-      </div>
-      <div class="kpi-cell accent-teal">
-        <div class="kpi-label">Mean confidence</div>
-        <div class="kpi-value">{avg_conf:.1f}%</div>
-      </div>
-      <div class="kpi-cell">
-        <div class="kpi-label">Inference time</div>
-        <div class="kpi-value">{time_str}</div>
-      </div>
-    </div>""", unsafe_allow_html=True)
- 
-    tags = "".join(
-        f'<div class="tag-item"><span>{obj}</span><span class="tag-count">{cnt}</span></div>'
-        for obj, cnt in sorted(counts.items(), key=lambda x: -x[1])
-    )
+
+    total = len(dets)
+    avg_conf = float(np.mean([d["confidence"] for d in dets]) * 100)
+    time_str = f"{ms / 1000:.2f}S" if ms >= 1000 else f"{ms:.0f}MS"
+    fps = 1000.0 / ms if ms > 0 else 0.0
+    fps_str = f"{fps:.1f}" if fps >= 1 else f"{fps:.2f}"
+
     st.markdown(
-        f'<div class="class-panel">'
-        f'<div class="class-panel-title">Detected classes</div>'
-        f'<div class="tag-list">{tags}</div>'
+        f'<div class="kpi-strip">'
+        f'<div class="kpi-cell"><div class="kpi-label">DETECTIONS</div><div class="kpi-val red">{total}</div></div>'
+        f'<div class="kpi-cell"><div class="kpi-label">CLASSES</div><div class="kpi-val">{len(counts)}</div></div>'
+        f'<div class="kpi-cell"><div class="kpi-label">MEAN CONF.</div><div class="kpi-val sage">{avg_conf:.1f}<span class="kpi-unit">%</span></div></div>'
+        f'<div class="kpi-cell"><div class="kpi-label">INFERENCE</div><div class="kpi-val sand">{time_str}</div></div>'
+        f'<div class="kpi-cell"><div class="kpi-label">THROUGHPUT</div><div class="kpi-val sage">{fps_str}<span class="kpi-unit">FPS</span></div></div>'
         f'</div>',
         unsafe_allow_html=True,
     )
- 
-    with st.expander("Confidence breakdown", expanded=False):
-        rows_html = []
+
+    sorted_counts = sorted(counts.items(), key=lambda x: -x[1])
+    rows = "".join(
+        f'<div class="bar-row">'
+        f'<div class="bar-name">{obj}</div>'
+        f'<div class="bar-track"><div class="bar-fill" style="width:{cnt / total * 100:.1f}%;background:var(--red)"></div></div>'
+        f'<div class="bar-stat">{cnt} <em>· {cnt / total * 100:.0f}%</em></div>'
+        f'</div>'
+        for obj, cnt in sorted_counts
+    )
+    st.markdown(
+        f'<div class="panel"><div class="panel-head">'
+        f'<span class="panel-title">CLASS DISTRIBUTION</span>'
+        f'<span class="panel-meta">* {len(sorted_counts)} UNIQUE · {total} TOTAL</span>'
+        f'</div>{rows}</div>',
+        unsafe_allow_html=True,
+    )
+
+    with st.expander("PER-DETECTION CONFIDENCE", expanded=False):
+        conf_rows = []
         for d in sorted(dets, key=lambda x: -x["confidence"]):
             pct = d["confidence"] * 100
-            col = "#4A9B8E" if pct >= 70 else "#D97736" if pct >= 50 else "#C95D4B"
-            inst = f'<span class="conf-inst">#{d["instance"]}</span>' if "instance" in d else ""
-            rows_html.append(
-                f'<div class="conf-row">'
-                f'<div class="conf-header">'
-                f'<span class="conf-name">{d["label"]}{inst}</span>'
-                f'<span class="conf-pct" style="color:{col}">{pct:.1f}%</span>'
-                f'</div>'
-                f'<div class="conf-track"><div class="conf-fill" style="width:{pct}%;background:{col}"></div></div>'
+            col = "var(--sage)" if pct >= 70 else "var(--sand)" if pct >= 50 else "var(--red)"
+            inst = f'<span class="bar-inst">#{d["instance"]}</span>' if "instance" in d else ""
+            conf_rows.append(
+                f'<div class="bar-row">'
+                f'<div class="bar-name">{d["label"]}{inst}</div>'
+                f'<div class="bar-track"><div class="bar-fill" style="width:{pct:.1f}%;background:{col}"></div></div>'
+                f'<div class="bar-stat" style="color:{col}">{pct:.1f}%</div>'
                 f'</div>'
             )
-        st.markdown("".join(rows_html), unsafe_allow_html=True)
- 
- 
-# ══════════════════════════════════════════════════════════════════════════════
-# IMAGE TAB
-# ══════════════════════════════════════════════════════════════════════════════
+        st.markdown("".join(conf_rows), unsafe_allow_html=True)
+
+
+def render_exports(file_name: str, ann_rgb: np.ndarray, dets: list, counts: dict, ms: float):
+    if not dets:
+        return
+    stem = os.path.splitext(file_name)[0]
+    png_buf = io.BytesIO()
+    Image.fromarray(ann_rgb).save(png_buf, format="PNG")
+    payload = json.dumps(
+        {"image": file_name, "inference_ms": round(ms, 1), "fps": round(1000.0 / ms, 2) if ms > 0 else 0.0,
+         "total_detections": len(dets), "counts": counts, "detections": dets},
+        indent=2,
+    )
+    csv_buf = io.StringIO()
+    w = csv.writer(csv_buf)
+    w.writerow(["label", "confidence", "x1", "y1", "x2", "y2", "instance"])
+    for d in dets:
+        w.writerow([d["label"], round(d["confidence"], 4), *d["bbox"], d.get("instance", "")])
+
+    st.markdown('<div class="export-label">EXPORTS</div>', unsafe_allow_html=True)
+    c1, c2, c3 = st.columns(3, gap="medium")
+    with c1:
+        st.markdown('<div class="cta-primary">', unsafe_allow_html=True)
+        st.download_button("DOWNLOAD PNG", png_buf.getvalue(), file_name=f"{stem}_annotated.png", mime="image/png", use_container_width=True)
+        st.markdown("</div>", unsafe_allow_html=True)
+    with c2:
+        st.download_button("EXPORT JSON", payload, file_name=f"{stem}_detections.json", mime="application/json", use_container_width=True)
+    with c3:
+        st.download_button("EXPORT CSV", csv_buf.getvalue(), file_name=f"{stem}_detections.csv", mime="text/csv", use_container_width=True)
+
+
 def tab_image(model, seg, conf, iou, maxd, multi_on):
-    up = st.file_uploader(
-        "Image file (JPG, PNG, JPEG, WEBP)",
-        type=["jpg","png","jpeg","webp"], key="img_up",
-        label_visibility="visible"
-    )
+    up = st.file_uploader("IMAGE · JPG, PNG, JPEG, WEBP", type=["jpg", "png", "jpeg", "webp"], key="img_up")
     if up is None:
-        st.markdown("""
-        <div class="empty-frame">
-          <div class="empty-title">Upload an image to inspect</div>
-          <div class="empty-hint">JPG &middot; PNG &middot; JPEG &middot; WEBP</div>
-        </div>""", unsafe_allow_html=True)
         return
- 
+
     pil = Image.open(up).convert("RGB")
+    w, h = pil.size
     bgr = cv2.cvtColor(np.array(pil), cv2.COLOR_RGB2BGR)
- 
-    with st.spinner("Running inference…"):
-        t0=time.perf_counter()
-        ann,counts,dets=run_inference(bgr,model,conf,iou,seg,maxd,multi_on)
-        ms=(time.perf_counter()-t0)*1000
- 
-    ann_rgb = cv2.cvtColor(ann,cv2.COLOR_BGR2RGB)
-    col1,col2=st.columns(2,gap="medium")
-    with col1:
-        st.markdown('<div class="frame-label"><span class="dot"></span>Source frame</div>',unsafe_allow_html=True)
-        st.image(pil, use_container_width=True)
-    with col2:
-        st.markdown('<div class="frame-label out"><span class="dot"></span>Annotated output</div>',unsafe_allow_html=True)
+
+    with st.status("RUNNING INFERENCE…", expanded=False) as status:
+        t0 = time.perf_counter()
+        ann, counts, dets = run_inference(bgr, model, conf, iou, seg, maxd, multi_on)
+        ms = (time.perf_counter() - t0) * 1000
+        status.update(label=f"DONE · {len(dets)} DETECTIONS · {ms / 1000:.2f}S", state="complete")
+
+    ann_rgb = cv2.cvtColor(ann, cv2.COLOR_BGR2RGB)
+    view = st.radio("VIEW", ["ANNOTATED", "SIDE BY SIDE"], horizontal=True, label_visibility="collapsed", key="img_view")
+    if view == "ANNOTATED":
+        st.markdown(f'<div class="plate-bar"><span class="plate-name">ANNOTATED</span><span class="plate-spec">{w} × {h} PX</span></div>', unsafe_allow_html=True)
         st.image(ann_rgb, use_container_width=True)
- 
-    render_results(dets,counts,ms)
+    else:
+        col1, col2 = st.columns(2, gap="medium")
+        with col1:
+            st.markdown(f'<div class="plate-bar"><span class="plate-name">ORIGINAL</span><span class="plate-spec">{w} × {h}</span></div>', unsafe_allow_html=True)
+            st.image(pil, use_container_width=True)
+        with col2:
+            st.markdown(f'<div class="plate-bar"><span class="plate-name">DETECTED</span><span class="plate-spec">{len(dets)} OBJECTS</span></div>', unsafe_allow_html=True)
+            st.image(ann_rgb, use_container_width=True)
 
-    if dets:
-        stem = os.path.splitext(up.name)[0]
-        png_buf = io.BytesIO()
-        Image.fromarray(ann_rgb).save(png_buf, format="PNG")
-        json_data = json.dumps({"image": up.name, "inference_ms": round(ms, 1), "counts": counts, "detections": dets}, indent=2)
-        csv_buf = io.StringIO()
-        writer = csv.writer(csv_buf)
-        writer.writerow(["label", "confidence", "x1", "y1", "x2", "y2", "instance"])
-        for d in dets:
-            x1, y1, x2, y2 = d["bbox"]
-            writer.writerow([d["label"], round(d["confidence"], 4), x1, y1, x2, y2, d.get("instance", "")])
+    render_results(dets, counts, ms)
+    render_exports(up.name, ann_rgb, dets, counts, ms)
 
-        st.markdown('<div class="export-label">Exports</div>', unsafe_allow_html=True)
-        d1, d2, d3 = st.columns(3)
-        with d1:
-            st.download_button("Download PNG", png_buf.getvalue(), file_name=f"{stem}_detected.png", mime="image/png", use_container_width=True)
-        with d2:
-            st.download_button("Export JSON", json_data, file_name=f"{stem}_detections.json", mime="application/json", use_container_width=True)
-        with d3:
-            st.download_button("Export CSV", csv_buf.getvalue(), file_name=f"{stem}_detections.csv", mime="text/csv", use_container_width=True)
- 
- 
-# ══════════════════════════════════════════════════════════════════════════════
-# VIDEO TAB
-# ══════════════════════════════════════════════════════════════════════════════
+
 def tab_video(model, seg, conf, iou, maxd, multi_on):
-    up = st.file_uploader(
-        "Video file (MP4, AVI, MOV)",
-        type=["mp4","avi","mov"], key="vid_up",
-        label_visibility="visible"
-    )
+    up = st.file_uploader("VIDEO · MP4, AVI, MOV", type=["mp4", "avi", "mov"], key="vid_up")
     if up is None:
-        st.markdown("""
-        <div class="empty-frame">
-          <div class="empty-title">Upload a video to scan</div>
-          <div class="empty-hint">MP4 &middot; AVI &middot; MOV</div>
-        </div>""", unsafe_allow_html=True)
         return
- 
-    skip = st.slider("Frame stride", 1, 8, 2, 1,
-                     help="1 analyses every frame. Higher values trade temporal detail for speed.")
- 
-    suffix = os.path.splitext(up.name)[1] or ".mp4"
-    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
-        tmp.write(up.read()); path=tmp.name
- 
-    cap=cv2.VideoCapture(path)
-    total=int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
- 
-    vcol,scol=st.columns([3,1],gap="medium")
-    with vcol: fslot=st.empty()
+
+    c1, c2 = st.columns([3, 1])
+    with c1:
+        skip = st.slider("FRAME STRIDE", 1, 8, 2, 1)
+    with c2:
+        st.markdown('<div style="height:22px"></div>', unsafe_allow_html=True)
+        stop_btn = st.button("STOP", key="vstop", use_container_width=True)
+
+    with tempfile.NamedTemporaryFile(suffix=os.path.splitext(up.name)[1] or ".mp4", delete=False) as tmp:
+        tmp.write(up.read())
+        path = tmp.name
+
+    cap = cv2.VideoCapture(path)
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    vcol, scol = st.columns([3, 1], gap="medium")
+    with vcol:
+        fslot = st.empty()
     with scol:
-        prog_slot=st.empty()
-        stat_slot=st.empty()
- 
-    stop_btn=st.button("Stop", key="vstop")
-    fidx=0; cumul=defaultdict(int)
- 
+        prog_slot, kpi_slot, stat_slot = st.empty(), st.empty(), st.empty()
+
+    fidx = processed = 0
+    cumul = defaultdict(int)
+    t_start = time.perf_counter()
     try:
         while cap.isOpened() and not stop_btn:
-            ret,frame=cap.read()
-            if not ret: break
-            fidx+=1
-            if fidx%skip!=0: continue
-            ann,cnts,_=run_inference(frame,model,conf,iou,seg,maxd,multi_on)
-            for k,v in cnts.items(): cumul[k]+=v
-            fslot.image(cv2.cvtColor(ann,cv2.COLOR_BGR2RGB),use_container_width=True)
-            if total>0:
-                pct=min(fidx/total,1.0)
-                prog_slot.markdown(f"""
-                <div style="margin-bottom:0.85rem">
-                  <div class="stat-title" style="border:none;margin-bottom:4px">Progress</div>
-                  <div style="background:#212429;border-radius:3px;height:5px;overflow:hidden">
-                    <div style="width:{pct*100:.1f}%;height:100%;background:#D97736;border-radius:3px"></div>
-                  </div>
-                  <div style="font-size:0.72rem;color:#9C978E;font-family:'IBM Plex Mono',monospace;margin-top:4px">{fidx} / {total} frames</div>
-                </div>""", unsafe_allow_html=True)
-            rows="".join(f'<div class="stat-row"><span class="k">{o}</span><span class="v">{c}</span></div>'
-                         for o,c in sorted(cumul.items(),key=lambda x:-x[1])[:12])
-            stat_slot.markdown(f"""
-            <div class="stat-box">
-              <div class="stat-title">Cumulative counts</div>
-              {rows}
-            </div>""", unsafe_allow_html=True)
+            ret, frame = cap.read()
+            if not ret:
+                break
+            fidx += 1
+            if fidx % skip != 0:
+                continue
+            tf0 = time.perf_counter()
+            ann, cnts, _ = run_inference(frame, model, conf, iou, seg, maxd, multi_on)
+            f_ms = (time.perf_counter() - tf0) * 1000
+            processed += 1
+            fps = processed / max(time.perf_counter() - t_start, 1e-6)
+            for k, v in cnts.items():
+                cumul[k] += v
+            fslot.image(cv2.cvtColor(ann, cv2.COLOR_BGR2RGB), use_container_width=True)
+            if total > 0:
+                pct = min(fidx / total, 1.0) * 100
+                prog_slot.markdown(f'<div class="prog-head"><span>PROGRESS</span><span>{fidx}/{total} ({pct:.0f}%)</span></div><div class="prog-track"><div class="prog-fill" style="width:{pct:.1f}%"></div></div>', unsafe_allow_html=True)
+            kpi_slot.markdown(f'<div class="live-grid"><div class="live-cell"><div class="live-k">FPS</div><div class="live-v">{fps:.1f}</div></div><div class="live-cell"><div class="live-k">FRAME</div><div class="live-v">{f_ms:.0f}MS</div></div></div>', unsafe_allow_html=True)
+            rows = "".join(f'<div class="live-row"><span>{o}</span><span>{c}</span></div>' for o, c in sorted(cumul.items(), key=lambda x: -x[1])[:12])
+            stat_slot.markdown(f'<div class="panel" style="margin-top:0;padding:14px"><div class="panel-head"><span class="panel-title">COUNTS</span><span class="panel-meta">{sum(cumul.values())}</span></div>{rows}</div>', unsafe_allow_html=True)
     finally:
         cap.release()
         if os.path.exists(path):
             os.unlink(path)
-    st.success(f"Completed — processed {fidx} frames.")
- 
- 
-# ══════════════════════════════════════════════════════════════════════════════
-# WEBCAM TAB
-# ══════════════════════════════════════════════════════════════════════════════
+    st.success(f"DONE — {processed} FRAMES IN {time.perf_counter() - t_start:.1f}S.")
+
+
 def tab_webcam(model, seg, conf, iou, maxd, multi_on):
-    st.info("Live camera capture requires running this app locally with an attached camera.")
- 
-    if "wc" not in st.session_state: st.session_state.wc=False
-    c1,c2,_=st.columns([1,1,4])
+    st.info("LIVE CAMERA REQUIRES RUNNING LOCALLY WITH A WEBCAM.")
+    if "wc" not in st.session_state:
+        st.session_state.wc = False
+    c1, c2, _ = st.columns([1, 1, 5])
     with c1:
-        if st.button("Start", use_container_width=True, key="wstart"):
-            st.session_state.wc=True
+        if st.button("START", use_container_width=True, key="wstart"):
+            st.session_state.wc = True
     with c2:
-        if st.button("Stop", use_container_width=True, key="wstop"):
-            st.session_state.wc=False
-    if not st.session_state.wc: return
- 
-    cap=cv2.VideoCapture(0)
+        if st.button("STOP", use_container_width=True, key="wstop"):
+            st.session_state.wc = False
+    if not st.session_state.wc:
+        return
+
+    cap = cv2.VideoCapture(0)
     if not cap.isOpened():
-        st.error("Could not open camera. Confirm it is connected and not in use by another application.")
-        st.session_state.wc=False; return
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH,1280)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT,720)
-    cap.set(cv2.CAP_PROP_FPS,30)
- 
-    vcol,scol=st.columns([3,1],gap="medium")
-    with vcol: fslot=st.empty()
-    with scol: sslot=st.empty()
-    prev=time.time(); fc=0
- 
+        st.error("COULD NOT OPEN CAMERA.")
+        st.session_state.wc = False
+        return
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+    cap.set(cv2.CAP_PROP_FPS, 30)
+
+    vcol, scol = st.columns([3, 1], gap="medium")
+    with vcol:
+        fslot = st.empty()
+    with scol:
+        kpi_slot, sslot = st.empty(), st.empty()
+
+    prev, fc, fps_v = time.time(), 0, 0.0
     try:
         while st.session_state.wc:
-            ret,frame=cap.read()
-            if not ret: break
-            ann,cnts,_=run_inference(frame,model,conf,iou,seg,maxd,multi_on)
-            fc+=1; now=time.time()
-            if now-prev>=1.0:
-                fps_v=fc/(now-prev); fc=0; prev=now
-                cv2.putText(ann,f"FPS {fps_v:.1f}",(ann.shape[1]-130,28),
-                            cv2.FONT_HERSHEY_SIMPLEX,0.8,(228,234,237),2,cv2.LINE_AA)
-            fslot.image(cv2.cvtColor(ann,cv2.COLOR_BGR2RGB),use_container_width=True)
-            rows="".join(f'<div class="stat-row"><span class="k">{o}</span><span class="v">{c}</span></div>'
-                         for o,c in sorted(cnts.items(),key=lambda x:-x[1]))
-            sslot.markdown(f'<div class="stat-box"><div class="stat-title">Live counts</div>{rows}</div>',
-                           unsafe_allow_html=True)
+            ret, frame = cap.read()
+            if not ret:
+                break
+            tf0 = time.perf_counter()
+            ann, cnts, _ = run_inference(frame, model, conf, iou, seg, maxd, multi_on)
+            f_ms = (time.perf_counter() - tf0) * 1000
+            fc += 1
+            now = time.time()
+            if now - prev >= 1.0:
+                fps_v, fc, prev = fc / (now - prev), 0, now
+            fslot.image(cv2.cvtColor(ann, cv2.COLOR_BGR2RGB), use_container_width=True)
+            kpi_slot.markdown(f'<div class="live-grid"><div class="live-cell"><div class="live-k">FPS</div><div class="live-v">{fps_v:.1f}</div></div><div class="live-cell"><div class="live-k">LATENCY</div><div class="live-v">{f_ms:.0f}MS</div></div></div>', unsafe_allow_html=True)
+            rows = "".join(f'<div class="live-row"><span>{o}</span><span>{c}</span></div>' for o, c in sorted(cnts.items(), key=lambda x: -x[1]))
+            sslot.markdown(f'<div class="panel" style="margin-top:0;padding:14px"><div class="panel-head"><span class="panel-title">LIVE</span></div>{rows}</div>', unsafe_allow_html=True)
     finally:
-        cap.release(); sslot.empty()
- 
- 
-# ══════════════════════════════════════════════════════════════════════════════
-# MAIN
-# ══════════════════════════════════════════════════════════════════════════════
+        cap.release()
+        sslot.empty()
+
+
 def main():
-    seg,conf,iou,maxd,active_file,multi_on=render_sidebar()
- 
-    st.markdown("""
-    <div class="masthead">
-      <div>
-        <div class="masthead-eyebrow">Computer Vision &middot; YOLOv11</div>
-        <h1>Object Detection &amp; Segmentation</h1>
-        <p class="masthead-sub">Upload a frame, video clip, or live feed to inspect detections, polygon masks, and structured export reports.</p>
-      </div>
-      <div class="masthead-meta">
-        <span class="meta-item">Model <strong>yolo11l</strong></span>
-        <span class="meta-item">Fusion <strong>WBF</strong></span>
-        <span class="meta-item">Classes <strong>80 COCO</strong></span>
-      </div>
-    </div>""", unsafe_allow_html=True)
- 
-    model=load_model(active_file)
- 
-    t_img,t_vid,t_cam=st.tabs(["Image","Video","Camera"])
-    with t_img: tab_image(model,seg,conf,iou,maxd,multi_on)
-    with t_vid: tab_video(model,seg,conf,iou,maxd,multi_on)
-    with t_cam: tab_webcam(model,seg,conf,iou,maxd,multi_on)
- 
-if __name__=="__main__":
+    seg, conf, iou, maxd, active_file, multi_on, base = render_sidebar()
+
+    st.markdown(
+        f'<div class="masthead">'
+        f'<div class="masthead-top"><span class="wordmark">VISION</span></div>'
+        f'<h1>OBJECT DETECTION &amp; <span class="hl">SEGMENTATION</span></h1>'
+        f'<div class="masthead-meta">'
+        f'<span class="meta">MODEL<b>{base.upper()}</b></span>'
+        f'<span class="meta">MODE<b class="ok">{"SEGMENTATION" if seg else "DETECTION"}</b></span>'
+        f'<span class="meta">PASS<b>{"WBF 640+1280" if multi_on else "SINGLE 640"}</b></span>'
+        f'<span class="meta">CLASSES<b>80 COCO</b></span>'
+        f'</div></div>',
+        unsafe_allow_html=True,
+    )
+
+    model = load_model(active_file)
+    t_img, t_vid, t_cam = st.tabs(["IMAGE", "VIDEO", "CAMERA"])
+    with t_img:
+        tab_image(model, seg, conf, iou, maxd, multi_on)
+    with t_vid:
+        tab_video(model, seg, conf, iou, maxd, multi_on)
+    with t_cam:
+        tab_webcam(model, seg, conf, iou, maxd, multi_on)
+
+
+if __name__ == "__main__":
     main()
- 
