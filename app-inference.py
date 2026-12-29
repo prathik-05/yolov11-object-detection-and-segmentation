@@ -1,11 +1,9 @@
 """
-🎯 YOLOv11 Object Detection & Segmentation
-  • Multi-scale inference (640 + 1280) always on — no crowd mode toggle needed
-  • Weighted Box Fusion replaces plain NMS — accurate on overlapping objects
-  • CLAHE pre-processing always active — handles haze, overcast, low-light
-  • Per-instance segmentation colours — every object uniquely coloured
-  • Mask threshold 0.35 — preserves fine edges (fur, hair, leaves)
-  • Premium dark UI — glassmorphism sidebar, neon accents, smooth transitions
+Vision Studio — YOLOv11 Object Detection & Segmentation
+  • Multi-scale inference (640 + 1280) with Weighted Box Fusion
+  • CLAHE contrast pre-processing for hazy or low-light frames
+  • Per-instance segmentation masks with clean alpha blending
+  • Tri-color studio UI (charcoal, warm amber, verdigris teal)
 """
  
 import cv2
@@ -31,325 +29,507 @@ logger = logging.getLogger(__name__)
  
 # ── Page config ────────────────────────────────────────────────────────────────
 st.set_page_config(
-    page_title="VisionAI · YOLOv11",
-    page_icon="🎯",
+    page_title="Vision Studio — YOLOv11",
+    page_icon="◐",
     layout="wide",
     initial_sidebar_state="expanded",
 )
- 
+
 # ══════════════════════════════════════════════════════════════════════════════
-# PREMIUM UI  —  full dark glassmorphism theme
+# UI THEME — Warm Studio Darkroom (Charcoal / Amber Copper / Verdigris Teal)
 # ══════════════════════════════════════════════════════════════════════════════
 st.markdown("""
 <style>
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap');
- 
-/* ── Reset & base ─────────────────────────────────────────────────────────── */
-*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
-html, body, [class*="css"] {
-  font-family: 'Inter', sans-serif !important;
-  background: #080b14 !important;
-  color: #e2e8f0 !important;
+@import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&family=Instrument+Serif:ital@0;1&display=swap');
+
+:root {
+  --bg-canvas:   #111214;
+  --bg-surface:  #181A1E;
+  --bg-elevated: #1F2227;
+  --bg-sidebar:  #141619;
+  --border:      #282B31;
+  --border-soft: #212429;
+  --text-main:   #EDEAE4;
+  --text-muted:  #9C978E;
+  --text-dim:    #6E6A63;
+  --amber:       #D97736;
+  --amber-soft:  rgba(217, 119, 54, 0.14);
+  --amber-line:  rgba(217, 119, 54, 0.35);
+  --teal:        #4A9B8E;
+  --teal-soft:   rgba(74, 155, 142, 0.14);
+  --clay:        #C95D4B;
 }
-.main .block-container { padding: 1.5rem 2rem 3rem !important; max-width: 1400px !important; }
- 
-/* ── Scrollbar ────────────────────────────────────────────────────────────── */
-::-webkit-scrollbar { width: 4px; height: 4px; }
-::-webkit-scrollbar-track { background: #0d1117; }
-::-webkit-scrollbar-thumb { background: #30363d; border-radius: 4px; }
- 
-/* ── Hero header ──────────────────────────────────────────────────────────── */
-.hero {
-  position: relative;
-  background: linear-gradient(135deg, #0d1117 0%, #0a0f1e 40%, #060d1f 100%);
-  border: 1px solid rgba(99,179,237,0.12);
-  border-radius: 20px;
-  padding: 2.8rem 3rem 2.4rem;
-  margin-bottom: 1.8rem;
-  overflow: hidden;
-  text-align: center;
+
+/* Base */
+*, *::before, *::after { box-sizing: border-box; }
+html, body, .stApp, [data-testid="stAppViewContainer"], [data-testid="stHeader"] {
+  background-color: var(--bg-canvas) !important;
+  color: var(--text-main) !important;
+  font-family: 'DM Sans', -apple-system, BlinkMacSystemFont, sans-serif !important;
 }
-.hero::before {
-  content: '';
-  position: absolute;
-  top: -60px; left: 50%; transform: translateX(-50%);
-  width: 600px; height: 180px;
-  background: radial-gradient(ellipse, rgba(99,102,241,0.18) 0%, transparent 70%);
-  pointer-events: none;
+.main .block-container {
+  padding: 2rem 2.4rem 3.5rem !important;
+  max-width: 1320px !important;
 }
-.hero::after {
-  content: '';
-  position: absolute;
-  bottom: 0; left: 0; right: 0; height: 1px;
-  background: linear-gradient(90deg, transparent, rgba(99,102,241,0.4), rgba(236,72,153,0.4), transparent);
+
+/* Scrollbar */
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-track { background: var(--bg-canvas); }
+::-webkit-scrollbar-thumb { background: #31353D; border-radius: 3px; }
+::-webkit-scrollbar-thumb:hover { background: var(--amber); }
+
+/* Editorial Masthead (no card box, no glow, pure typographic hierarchy) */
+.masthead {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-end;
+  gap: 1.5rem;
+  padding: 0 0 1.35rem 0;
+  margin-bottom: 1.65rem;
+  border-bottom: 1px solid var(--border);
+  flex-wrap: nowrap;
 }
-.hero-badge {
-  display: inline-flex; align-items: center; gap: 6px;
-  background: rgba(99,102,241,0.12);
-  border: 1px solid rgba(99,102,241,0.25);
-  border-radius: 20px;
-  padding: 4px 14px;
-  font-size: 0.72rem; font-weight: 600;
-  letter-spacing: 1.5px; text-transform: uppercase;
-  color: #818cf8; margin-bottom: 1rem;
+.masthead > div:first-child { min-width: 0; }
+.masthead-eyebrow {
+  font-family: 'IBM Plex Mono', monospace;
+  font-size: 0.72rem;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--amber);
+  margin-bottom: 0.4rem;
 }
-.hero-badge::before { content: '●'; color: #4ade80; font-size: 8px; }
-.hero h1 {
-  font-size: 2.8rem; font-weight: 700; letter-spacing: -1.5px;
-  background: linear-gradient(135deg, #e2e8f0 0%, #818cf8 50%, #c084fc 100%);
-  -webkit-background-clip: text; -webkit-text-fill-color: transparent;
-  background-clip: text; margin-bottom: 0.6rem; line-height: 1.1;
+.masthead h1 {
+  font-family: 'Instrument Serif', Georgia, serif !important;
+  font-size: 3rem !important;
+  font-weight: 400 !important;
+  line-height: 1.02 !important;
+  letter-spacing: -0.015em !important;
+  color: var(--text-main) !important;
+  margin: 0 !important;
+  padding: 0 !important;
 }
-.hero p {
-  font-size: 0.92rem; color: #64748b; font-weight: 400; letter-spacing: 0.2px;
-  max-width: 560px; margin: 0 auto;
+.masthead-sub {
+  font-size: 0.94rem;
+  color: var(--text-muted);
+  margin-top: 0.45rem;
+  max-width: 540px;
+  line-height: 1.5;
 }
-.hero-chips {
-  display: flex; gap: 8px; flex-wrap: wrap;
-  justify-content: center; margin-top: 1.4rem;
+.masthead-meta {
+  display: flex;
+  gap: 1.15rem;
+  align-items: center;
+  padding-bottom: 0.35rem;
+  flex-shrink: 0;
+  white-space: nowrap;
 }
-.chip {
-  background: rgba(15,23,42,0.8);
-  border: 1px solid rgba(99,102,241,0.2);
-  border-radius: 8px; padding: 4px 12px;
-  font-size: 0.72rem; color: #94a3b8; font-family: 'JetBrains Mono', monospace;
+.meta-item {
+  font-family: 'IBM Plex Mono', monospace;
+  font-size: 0.72rem;
+  color: var(--text-dim);
+  letter-spacing: 0.04em;
 }
- 
-/* ── Sidebar ──────────────────────────────────────────────────────────────── */
+.meta-item strong {
+  color: var(--teal);
+  font-weight: 500;
+}
+
+/* Sidebar */
 section[data-testid="stSidebar"] {
-  background: linear-gradient(180deg, #0a0f1e 0%, #080b14 100%) !important;
-  border-right: 1px solid rgba(99,102,241,0.1) !important;
+  background-color: var(--bg-sidebar) !important;
+  border-right: 1px solid var(--border) !important;
 }
-section[data-testid="stSidebar"] > div { padding-top: 1.5rem !important; }
-section[data-testid="stSidebar"] * { color: #cbd5e1 !important; }
-section[data-testid="stSidebar"] h2,
-section[data-testid="stSidebar"] h3 { color: #e2e8f0 !important; }
-section[data-testid="stSidebar"] .stSlider > div > div > div {
-  background: #818cf8 !important;
+section[data-testid="stSidebar"] > div { padding: 1.25rem 1.15rem !important; }
+section[data-testid="stSidebar"] p,
+section[data-testid="stSidebar"] span,
+section[data-testid="stSidebar"] label { color: var(--text-muted) !important; }
+
+.sb-brand {
+  padding-bottom: 0.9rem;
+  margin-bottom: 0.9rem;
+  border-bottom: 1px solid var(--border);
 }
-section[data-testid="stSidebar"] hr { border-color: rgba(99,102,241,0.15) !important; }
- 
-/* Sidebar logo block */
-.sb-logo {
-  display: flex; align-items: center; gap: 10px;
-  padding: 0 0.5rem 1.2rem;
-  border-bottom: 1px solid rgba(99,102,241,0.12);
-  margin-bottom: 1.2rem;
+.sb-brand-mark {
+  font-family: 'Instrument Serif', Georgia, serif;
+  font-size: 1.55rem;
+  color: var(--text-main) !important;
+  line-height: 1.1;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
 }
-.sb-logo-icon {
-  width: 36px; height: 36px; border-radius: 10px;
-  background: linear-gradient(135deg, #6366f1, #c084fc);
-  display: flex; align-items: center; justify-content: center;
-  font-size: 18px; flex-shrink: 0;
+.sb-mark-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--amber);
+  display: inline-block;
+  flex-shrink: 0;
 }
-.sb-logo-text { font-size: 1rem; font-weight: 700; color: #e2e8f0 !important; letter-spacing: -0.3px; }
-.sb-logo-sub  { font-size: 0.68rem; color: #475569 !important; font-family: 'JetBrains Mono', monospace; }
- 
-/* Sidebar section headers */
+.sb-brand-sub {
+  font-family: 'IBM Plex Mono', monospace;
+  font-size: 0.68rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-dim) !important;
+  margin-top: 0.3rem;
+}
+
 .sb-section {
-  font-size: 0.65rem; font-weight: 600; letter-spacing: 1.8px;
-  text-transform: uppercase; color: #475569 !important;
-  padding: 0 0.5rem; margin: 1.2rem 0 0.4rem;
+  font-family: 'IBM Plex Mono', monospace;
+  font-size: 0.66rem;
+  font-weight: 500;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--text-dim) !important;
+  margin: 0.95rem 0 0.45rem;
+  padding-bottom: 0.25rem;
+  border-bottom: 1px solid var(--border-soft);
 }
- 
-/* Model badge in sidebar */
-.model-badge {
-  background: rgba(99,102,241,0.08);
-  border: 1px solid rgba(99,102,241,0.2);
-  border-radius: 10px; padding: 10px 12px; margin: 0.8rem 0;
+
+.weights-readout {
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--teal);
+  border-radius: 6px;
+  padding: 0.6rem 0.8rem;
+  margin: 0.55rem 0 0.3rem;
 }
-.model-badge .mb-label { font-size: 0.65rem; color: #475569 !important; text-transform: uppercase; letter-spacing: 1px; }
-.model-badge .mb-name  { font-size: 0.82rem; font-family: 'JetBrains Mono', monospace; color: #818cf8 !important; font-weight: 500; margin-top: 2px; }
-.model-badge .mb-dot   { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: #4ade80; margin-right: 6px; box-shadow: 0 0 6px #4ade80; }
- 
-/* ── Tabs ─────────────────────────────────────────────────────────────────── */
+.weights-label {
+  font-family: 'IBM Plex Mono', monospace;
+  font-size: 0.6rem;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--text-dim) !important;
+}
+.weights-value {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
+  font-family: 'IBM Plex Mono', monospace;
+  font-size: 0.78rem;
+  color: var(--text-main) !important;
+  margin-top: 0.2rem;
+  white-space: nowrap;
+}
+.weights-mode {
+  font-size: 0.66rem;
+  letter-spacing: 0.04em;
+  color: var(--teal) !important;
+  background: var(--teal-soft);
+  border-radius: 3px;
+  padding: 0.12rem 0.4rem;
+}
+
+.sb-notes {
+  font-size: 0.78rem;
+  color: var(--text-dim) !important;
+  line-height: 1.75;
+  margin-top: 0.3rem;
+}
+
+/* Tabs — crisp architectural underline */
 .stTabs [data-baseweb="tab-list"] {
-  background: rgba(15,23,42,0.6) !important;
-  border: 1px solid rgba(99,102,241,0.12) !important;
-  border-radius: 14px !important;
-  padding: 5px !important; gap: 4px !important;
+  background: transparent !important;
+  border: none !important;
+  border-bottom: 1px solid var(--border) !important;
+  border-radius: 0 !important;
+  padding: 0 !important;
+  gap: 1.8rem !important;
 }
 .stTabs [data-baseweb="tab"] {
   background: transparent !important;
-  border-radius: 10px !important;
-  color: #64748b !important;
-  font-weight: 500 !important; font-size: 0.88rem !important;
-  padding: 8px 20px !important; transition: all 0.2s !important;
+  border: none !important;
+  border-bottom: 2px solid transparent !important;
+  border-radius: 0 !important;
+  color: var(--text-dim) !important;
+  font-family: 'DM Sans', sans-serif !important;
+  font-size: 0.92rem !important;
+  font-weight: 500 !important;
+  padding: 0.65rem 0.1rem 0.75rem !important;
+  margin-bottom: -1px !important;
+  transition: color 0.15s ease, border-color 0.15s ease !important;
+}
+.stTabs [data-baseweb="tab"]:hover {
+  color: var(--text-main) !important;
 }
 .stTabs [aria-selected="true"] {
-  background: linear-gradient(135deg, #6366f1, #8b5cf6) !important;
-  color: white !important; box-shadow: 0 4px 15px rgba(99,102,241,0.3) !important;
+  background: transparent !important;
+  color: var(--text-main) !important;
+  border-bottom: 2px solid var(--amber) !important;
+  box-shadow: none !important;
 }
-.stTabs [data-baseweb="tab-panel"] { padding-top: 1.5rem !important; }
- 
-/* ── Upload zone ──────────────────────────────────────────────────────────── */
-.stFileUploader > div {
-  background: rgba(15,23,42,0.5) !important;
-  border: 2px dashed rgba(99,102,241,0.25) !important;
-  border-radius: 16px !important; transition: all 0.3s !important;
+[data-baseweb="tab-highlight"],
+[data-baseweb="tab-border"] { display: none !important; }
+.stTabs [data-baseweb="tab-panel"] { padding-top: 1.6rem !important; }
+
+/* Upload zone — viewfinder aesthetic */
+[data-testid="stFileUploaderDropzone"] {
+  background: var(--bg-surface) !important;
+  border: 1px dashed #3A3D45 !important;
+  border-radius: 8px !important;
+  padding: 1.25rem 1.4rem !important;
+  transition: border-color 0.2s ease, background-color 0.2s ease !important;
 }
-.stFileUploader > div:hover {
-  border-color: rgba(99,102,241,0.55) !important;
-  background: rgba(99,102,241,0.06) !important;
+[data-testid="stFileUploaderDropzone"]:hover {
+  border-color: var(--amber) !important;
+  background: #1C1E22 !important;
 }
-.stFileUploader label { color: #94a3b8 !important; }
- 
-/* ── Buttons ──────────────────────────────────────────────────────────────── */
-.stButton > button {
-  background: linear-gradient(135deg, #6366f1, #8b5cf6) !important;
-  border: none !important; border-radius: 10px !important;
-  color: white !important; font-weight: 600 !important;
-  font-family: 'Inter', sans-serif !important;
-  font-size: 0.85rem !important; letter-spacing: 0.3px !important;
-  padding: 0.55rem 1.2rem !important;
-  transition: all 0.25s !important; box-shadow: 0 4px 15px rgba(99,102,241,0.25) !important;
+[data-testid="stFileUploaderDropzone"] span,
+[data-testid="stFileUploaderDropzone"] small { color: var(--text-muted) !important; }
+.stFileUploader label {
+  font-family: 'IBM Plex Mono', monospace !important;
+  font-size: 0.74rem !important;
+  letter-spacing: 0.06em !important;
+  text-transform: uppercase !important;
+  color: var(--text-dim) !important;
 }
-.stButton > button:hover {
-  transform: translateY(-2px) !important;
-  box-shadow: 0 8px 25px rgba(99,102,241,0.4) !important;
-  filter: brightness(1.1) !important;
+
+/* Empty state frame */
+.empty-frame {
+  margin-top: 1.25rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-surface);
+  padding: 3.4rem 1.5rem;
+  text-align: center;
 }
-.stButton > button:active { transform: translateY(0px) !important; }
- 
-/* Stop button — red variant */
-.stop-btn > button {
-  background: linear-gradient(135deg, #ef4444, #dc2626) !important;
-  box-shadow: 0 4px 15px rgba(239,68,68,0.25) !important;
+.empty-title {
+  font-family: 'Instrument Serif', Georgia, serif;
+  font-size: 1.45rem;
+  color: var(--text-main);
+  margin-bottom: 0.35rem;
 }
-.stop-btn > button:hover { box-shadow: 0 8px 25px rgba(239,68,68,0.4) !important; }
- 
-/* ── Metric cards ─────────────────────────────────────────────────────────── */
-.metrics-row { display: grid; grid-template-columns: repeat(4,1fr); gap: 12px; margin: 1.5rem 0; }
-.m-card {
-  background: rgba(15,23,42,0.7);
-  border: 1px solid rgba(99,102,241,0.14);
-  border-radius: 14px; padding: 1.1rem 1.2rem;
-  position: relative; overflow: hidden;
-  transition: border-color 0.2s, transform 0.2s;
+.empty-hint {
+  font-family: 'IBM Plex Mono', monospace;
+  font-size: 0.73rem;
+  color: var(--text-dim);
+  letter-spacing: 0.06em;
 }
-.m-card:hover { border-color: rgba(99,102,241,0.35); transform: translateY(-2px); }
-.m-card::before {
-  content: ''; position: absolute; top: 0; left: 0; right: 0; height: 2px;
-  background: linear-gradient(90deg, #6366f1, #c084fc);
+
+/* Buttons — crisp matte studio style */
+.stButton > button,
+.stDownloadButton > button {
+  background: var(--bg-elevated) !important;
+  border: 1px solid var(--border) !important;
+  border-radius: 6px !important;
+  color: var(--text-main) !important;
+  font-family: 'DM Sans', sans-serif !important;
+  font-size: 0.84rem !important;
+  font-weight: 500 !important;
+  padding: 0.52rem 1rem !important;
+  box-shadow: none !important;
+  transition: border-color 0.15s ease, color 0.15s ease, background-color 0.15s ease !important;
 }
-.m-card .m-val {
-  font-size: 2rem; font-weight: 700; letter-spacing: -1px;
-  background: linear-gradient(135deg, #e2e8f0, #818cf8);
-  -webkit-background-clip: text; -webkit-text-fill-color: transparent;
-  background-clip: text; line-height: 1;
+.stButton > button:hover,
+.stDownloadButton > button:hover {
+  border-color: var(--amber) !important;
+  color: #FFFFFF !important;
+  background: var(--amber-soft) !important;
+  transform: none !important;
 }
-.m-card .m-lbl {
-  font-size: 0.68rem; color: #475569; text-transform: uppercase;
-  letter-spacing: 1.2px; margin-top: 4px; font-weight: 500;
+.stDownloadButton > button:focus,
+.stButton > button:focus {
+  border-color: var(--amber) !important;
+  box-shadow: 0 0 0 2px var(--amber-soft) !important;
 }
-.m-card .m-icon {
-  position: absolute; top: 1rem; right: 1rem;
-  font-size: 1.3rem; opacity: 0.3;
+
+/* KPI strip — editorial hairline dividers */
+.kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  margin: 1.5rem 0 1rem;
+  overflow: hidden;
 }
- 
-/* ── Detection panel ──────────────────────────────────────────────────────── */
-.det-panel {
-  background: rgba(15,23,42,0.5);
-  border: 1px solid rgba(99,102,241,0.12);
-  border-radius: 16px; padding: 1.5rem;
-  margin-top: 1rem;
+.kpi-cell {
+  padding: 1.15rem 1.35rem;
+  border-right: 1px solid var(--border);
 }
-.det-panel-title {
-  font-size: 0.72rem; font-weight: 600; letter-spacing: 1.5px;
-  text-transform: uppercase; color: #475569; margin-bottom: 1rem;
-  display: flex; align-items: center; gap: 8px;
+.kpi-cell:last-child { border-right: none; }
+.kpi-label {
+  font-family: 'IBM Plex Mono', monospace;
+  font-size: 0.66rem;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+  margin-bottom: 0.35rem;
 }
-.det-panel-title::after {
-  content: ''; flex: 1; height: 1px;
-  background: linear-gradient(90deg, rgba(99,102,241,0.2), transparent);
+.kpi-value {
+  font-family: 'IBM Plex Mono', monospace;
+  font-size: 1.75rem;
+  font-weight: 500;
+  color: var(--text-main);
+  line-height: 1.1;
 }
- 
-/* Class pills */
-.pills-wrap { display: flex; flex-wrap: wrap; gap: 8px; }
-.pill {
-  display: inline-flex; align-items: center; gap: 6px;
-  background: rgba(99,102,241,0.1);
-  border: 1px solid rgba(99,102,241,0.22);
-  border-radius: 20px; padding: 5px 13px;
-  font-size: 0.78rem; font-weight: 500; color: #a5b4fc;
-  transition: all 0.2s;
+.kpi-cell.accent-amber .kpi-value { color: var(--amber); }
+.kpi-cell.accent-teal .kpi-value { color: var(--teal); }
+
+/* Detected classes panel */
+.class-panel {
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 1.15rem 1.35rem;
+  margin-bottom: 1rem;
 }
-.pill:hover { background: rgba(99,102,241,0.2); border-color: rgba(99,102,241,0.4); }
-.pill .pill-count {
-  background: rgba(99,102,241,0.25);
-  border-radius: 10px; padding: 1px 7px;
-  font-size: 0.72rem; font-weight: 700; color: #818cf8;
+.class-panel-title {
+  font-family: 'IBM Plex Mono', monospace;
+  font-size: 0.68rem;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+  margin-bottom: 0.85rem;
 }
- 
-/* Confidence rows */
-.conf-row { padding: 7px 0; border-bottom: 1px solid rgba(99,102,241,0.07); }
+.tag-list { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+.tag-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 0.34rem 0.7rem;
+  font-size: 0.82rem;
+  color: var(--text-main);
+}
+.tag-count {
+  font-family: 'IBM Plex Mono', monospace;
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: var(--amber);
+}
+
+/* Confidence breakdown */
+.conf-row {
+  padding: 0.55rem 0;
+  border-bottom: 1px solid var(--border-soft);
+}
 .conf-row:last-child { border-bottom: none; }
 .conf-header {
-  display: flex; justify-content: space-between; align-items: center;
-  margin-bottom: 5px;
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  margin-bottom: 0.3rem;
 }
-.conf-name  { font-size: 0.8rem; color: #cbd5e1; font-weight: 500; }
-.conf-inst  { font-size: 0.68rem; color: #475569; font-family: 'JetBrains Mono', monospace; }
-.conf-pct   { font-size: 0.78rem; font-weight: 600; font-family: 'JetBrains Mono', monospace; }
-.conf-track { height: 5px; background: rgba(99,102,241,0.1); border-radius: 3px; overflow: hidden; }
-.conf-fill  { height: 100%; border-radius: 3px; transition: width 0.4s ease; }
- 
-/* Image comparison labels */
-.img-label {
-  font-size: 0.68rem; font-weight: 600; letter-spacing: 1.5px;
-  text-transform: uppercase; color: #475569; margin-bottom: 6px;
-  display: flex; align-items: center; gap: 6px;
-}
-.img-label span { width: 6px; height: 6px; border-radius: 50%; background: #6366f1; display: inline-block; }
- 
-/* Progress bar for video */
-.stProgress > div > div > div { background: linear-gradient(90deg, #6366f1, #c084fc) !important; }
- 
-/* Spinner */
-.stSpinner > div { border-top-color: #6366f1 !important; }
- 
-/* Alerts */
-.stAlert { border-radius: 12px !important; border: none !important; }
-.stSuccess { background: rgba(74,222,128,0.08) !important; border: 1px solid rgba(74,222,128,0.2) !important; }
-.stWarning { background: rgba(251,191,36,0.08) !important; border: 1px solid rgba(251,191,36,0.2) !important; }
-.stInfo    { background: rgba(99,102,241,0.08) !important; border: 1px solid rgba(99,102,241,0.2) !important; }
-.stError   { background: rgba(239,68,68,0.08) !important; border: 1px solid rgba(239,68,68,0.2) !important; }
- 
-/* Video stats panel */
-.live-stat {
-  background: rgba(15,23,42,0.6);
-  border: 1px solid rgba(99,102,241,0.12);
-  border-radius: 12px; padding: 1rem; margin-bottom: 0.5rem;
-}
-.live-stat-title { font-size: 0.65rem; color: #475569; text-transform: uppercase; letter-spacing: 1.2px; margin-bottom: 8px; font-weight: 600; }
-.live-stat-row   { display: flex; justify-content: space-between; padding: 3px 0; font-size: 0.8rem; }
-.live-stat-row .k { color: #64748b; }
-.live-stat-row .v { color: #a5b4fc; font-family: 'JetBrains Mono', monospace; font-weight: 500; }
- 
-/* Webcam controls */
-.cam-controls { display: flex; gap: 10px; margin-bottom: 1rem; }
- 
-/* ── Slider custom ────────────────────────────────────────────────────────── */
-.stSlider [data-baseweb="slider"] > div > div > div:last-child {
-  background: rgba(99,102,241,0.1) !important;
-  border: 1px solid rgba(99,102,241,0.25) !important;
-  color: #818cf8 !important;
-}
-div[data-testid="stSlider"] label { color: #94a3b8 !important; font-size: 0.82rem !important; }
- 
-/* Checkbox styling */
-.stCheckbox label { color: #94a3b8 !important; font-size: 0.85rem !important; }
-.stCheckbox [data-testid="stCheckbox"] > label > div:first-child {
-  background: rgba(99,102,241,0.1) !important;
-  border-color: rgba(99,102,241,0.3) !important;
-}
- 
-/* Fix misaligned default Streamlit tab underline */
-[data-baseweb="tab-highlight"] { display: none !important; }
-[data-baseweb="tab-border"] { background-color: rgba(99,102,241,0.12) !important; }
+.conf-name { font-size: 0.84rem; color: var(--text-main); }
+.conf-inst { font-family: 'IBM Plex Mono', monospace; font-size: 0.7rem; color: var(--text-dim); margin-left: 0.35rem; }
+.conf-pct  { font-family: 'IBM Plex Mono', monospace; font-size: 0.78rem; font-weight: 500; }
+.conf-track { height: 4px; background: var(--bg-elevated); border-radius: 2px; overflow: hidden; }
+.conf-fill  { height: 100%; border-radius: 2px; }
 
-/* Hide Streamlit branding */
-#MainMenu, footer, header { visibility: hidden !important; }
+/* Frame comparison labels */
+.frame-label {
+  font-family: 'IBM Plex Mono', monospace;
+  font-size: 0.68rem;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+  margin-bottom: 0.45rem;
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+.frame-label .dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-dim);
+}
+.frame-label.out .dot { background: var(--amber); }
+
+/* Image frames */
+[data-testid="stImage"] img {
+  border-radius: 6px;
+  border: 1px solid var(--border);
+}
+
+/* Live video / camera stats */
+.stat-box {
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 1rem;
+  margin-bottom: 0.75rem;
+}
+.stat-title {
+  font-family: 'IBM Plex Mono', monospace;
+  font-size: 0.65rem;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+  margin-bottom: 0.65rem;
+  padding-bottom: 0.35rem;
+  border-bottom: 1px solid var(--border-soft);
+}
+.stat-row {
+  display: flex;
+  justify-content: space-between;
+  padding: 0.25rem 0;
+  font-size: 0.82rem;
+}
+.stat-row .k { color: var(--text-muted); }
+.stat-row .v { font-family: 'IBM Plex Mono', monospace; color: var(--amber); font-weight: 500; }
+
+/* Sliders & checkboxes */
+div[data-testid="stSlider"] label {
+  font-size: 0.82rem !important;
+  color: var(--text-muted) !important;
+}
+.stSlider [role="slider"] {
+  background-color: var(--amber) !important;
+  border-color: var(--amber) !important;
+}
+.stSlider [data-baseweb="slider"] > div > div > div:nth-child(2) {
+  background-color: var(--amber) !important;
+}
+.stCheckbox label { color: var(--text-main) !important; font-size: 0.86rem !important; }
+
+/* Expander */
+[data-testid="stExpander"] {
+  background: var(--bg-surface) !important;
+  border: 1px solid var(--border) !important;
+  border-radius: 8px !important;
+}
+[data-testid="stExpander"] summary {
+  font-size: 0.84rem !important;
+  color: var(--text-muted) !important;
+}
+
+/* Alerts */
+.stAlert {
+  border-radius: 6px !important;
+  border: 1px solid var(--border) !important;
+  background: var(--bg-surface) !important;
+  color: var(--text-main) !important;
+}
+
+/* Export divider label */
+.export-label {
+  font-family: 'IBM Plex Mono', monospace;
+  font-size: 0.66rem;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+  margin: 1.15rem 0 0.5rem;
+}
+
+/* Responsive KPI grid */
+@media (max-width: 900px) {
+  .masthead { flex-wrap: wrap; }
+}
+@media (max-width: 780px) {
+  .kpi-strip { grid-template-columns: repeat(2, 1fr); }
+  .kpi-cell { border-bottom: 1px solid var(--border); }
+  .masthead h1 { font-size: 2.25rem !important; }
+}
+
+/* Hide default Streamlit chrome */
+#MainMenu, footer, .stDeployButton, [data-testid="stAppDeployButton"] { display: none !important; visibility: hidden !important; }
+header[data-testid="stHeader"] { background: transparent !important; }
 .viewerBadge_container__1QSob { display: none !important; }
 </style>
 """, unsafe_allow_html=True)
@@ -542,7 +722,7 @@ def run_inference(img_bgr, model, conf=0.35, iou=0.45, segmentation=False, max_d
 # ══════════════════════════════════════════════════════════════════════════════
 # MODEL LOADING  — lazy single-model cache (lower RAM, faster startup)
 # ══════════════════════════════════════════════════════════════════════════════
-@st.cache_resource(show_spinner="⚡ Loading AI model, please wait…")
+@st.cache_resource(show_spinner="Loading model weights…")
 def load_model(weights_path: str):
     try:
         return YOLO(weights_path)
@@ -555,47 +735,40 @@ def load_model(weights_path: str):
 # ══════════════════════════════════════════════════════════════════════════════
 def render_sidebar():
     with st.sidebar:
-        # Logo
         st.markdown("""
-        <div class="sb-logo">
-          <div class="sb-logo-icon">🎯</div>
-          <div>
-            <div class="sb-logo-text">VisionAI</div>
-            <div class="sb-logo-sub">Object Detection & Segmentation</div>
-          </div>
+        <div class="sb-brand">
+          <div class="sb-brand-mark"><span class="sb-mark-dot"></span>Vision Studio</div>
+          <div class="sb-brand-sub">YOLOv11 Detection Suite</div>
         </div>""", unsafe_allow_html=True)
  
-        # Mode
-        st.markdown('<div class="sb-section">Detection Mode</div>', unsafe_allow_html=True)
-        seg_on = st.checkbox("Enable segmentation masks", value=False,
-            help="Draws a coloured shape around each detected object — great for seeing exactly where each one is, especially when objects overlap")
+        st.markdown('<div class="sb-section">Mode</div>', unsafe_allow_html=True)
+        seg_on = st.checkbox("Segmentation masks", value=False,
+            help="Overlays per-instance polygon masks around each detected object.")
         multi_on = st.checkbox("Multi-scale (640 + 1280)", value=True,
-            help="Runs both 640 and 1280 passes and fuses boxes with WBF. Uncheck for faster speed on video or CPU.")
-        active = "Outline mode" if seg_on else "Box mode"
+            help="Runs 640 and 1280 inference fused with WBF. Disable for faster CPU or video scans.")
+        active = "Seg" if seg_on else "Det"
         active_file = "yolo11l-seg.pt" if seg_on else "yolo11l.pt"
         st.markdown(f"""
-        <div class="model-badge">
-          <div class="mb-label">Active model</div>
-          <div class="mb-name"><span class="mb-dot"></span>{active}</div>
+        <div class="weights-readout">
+          <div class="weights-label">Active weights</div>
+          <div class="weights-value"><span>{active_file}</span><span class="weights-mode">{active}</span></div>
         </div>""", unsafe_allow_html=True)
  
-        # Accuracy controls
-        st.markdown('<div class="sb-section">Accuracy Controls</div>', unsafe_allow_html=True)
-        conf = st.slider("Confidence", 0.10, 0.90, 0.35, 0.05,
-            help="How sure the AI must be before labelling something. Lower = finds more objects (may include uncertain ones). Higher = only shows objects it is very confident about.")
-        iou  = st.slider("Duplicate removal (IoU/NMS)", 0.10, 0.90, 0.50, 0.05,
-            help="Controls how aggressively duplicate boxes are removed. Lower = removes more overlapping boxes. Higher = keeps more separate detections when objects are close together.")
-        maxd = st.slider("Max objects to find", 10, 500, 200, 10,
-            help="The maximum number of objects the AI will label in one image or frame. Increase this if you have a very busy scene with lots of objects.")
+        st.markdown('<div class="sb-section">Thresholds</div>', unsafe_allow_html=True)
+        conf = st.slider("Confidence threshold", 0.10, 0.90, 0.35, 0.05,
+            help="Minimum score required to keep a detection.")
+        iou  = st.slider("Overlap threshold (IoU)", 0.10, 0.90, 0.50, 0.05,
+            help="Controls duplicate box suppression for nearby objects.")
+        maxd = st.slider("Max detections", 10, 500, 200, 10,
+            help="Upper limit on objects returned per frame.")
  
-        # How it works
         st.markdown('<div class="sb-section">Pipeline</div>', unsafe_allow_html=True)
         st.markdown("""
-        <div style="font-size:0.75rem;color:#475569;line-height:1.8;padding:0 0.2rem">
-          ✦ Scans image at two zoom levels<br>
-          ✦ Merges overlapping detections<br>
-          ✦ Auto-brightens dark/hazy images<br>
-          ✦ Detects 80 everyday object types
+        <div class="sb-notes">
+          Dual-scale 640 / 1280 inference<br>
+          Weighted Box Fusion merging<br>
+          CLAHE low-light contrast lift<br>
+          80 COCO object categories
         </div>""", unsafe_allow_html=True)
  
     return seg_on, conf, iou, maxd, active_file, multi_on
@@ -607,68 +780,60 @@ def render_sidebar():
 # ══════════════════════════════════════════════════════════════════════════════
 def render_results(dets, counts, ms):
     if not dets:
-        st.warning("Nothing detected — try moving the 'Confidence' slider lower, or check the image has clearly visible objects.")
+        st.warning("No objects found above the current confidence threshold. Lower the threshold or try another image.")
         return
  
     avg_conf = np.mean([d["confidence"] for d in dets])*100
     time_str = f"{ms/1000:.1f}s" if ms >= 1000 else f"{ms:.0f}ms"
  
-    # Metric cards
     st.markdown(f"""
-    <div class="metrics-row">
-      <div class="m-card">
-        <div class="m-icon">📦</div>
-        <div class="m-val">{len(dets)}</div>
-        <div class="m-lbl">Objects found</div>
+    <div class="kpi-strip">
+      <div class="kpi-cell accent-amber">
+        <div class="kpi-label">Detections</div>
+        <div class="kpi-value">{len(dets)}</div>
       </div>
-      <div class="m-card">
-        <div class="m-icon">🏷</div>
-        <div class="m-val">{len(counts)}</div>
-        <div class="m-lbl">Types of objects</div>
+      <div class="kpi-cell">
+        <div class="kpi-label">Unique classes</div>
+        <div class="kpi-value">{len(counts)}</div>
       </div>
-      <div class="m-card">
-        <div class="m-icon">📊</div>
-        <div class="m-val">{avg_conf:.1f}%</div>
-        <div class="m-lbl">Avg confidence</div>
+      <div class="kpi-cell accent-teal">
+        <div class="kpi-label">Mean confidence</div>
+        <div class="kpi-value">{avg_conf:.1f}%</div>
       </div>
-      <div class="m-card">
-        <div class="m-icon">⚡</div>
-        <div class="m-val">{time_str}</div>
-        <div class="m-lbl">Time to analyse</div>
+      <div class="kpi-cell">
+        <div class="kpi-label">Inference time</div>
+        <div class="kpi-value">{time_str}</div>
       </div>
     </div>""", unsafe_allow_html=True)
  
-    # Class pills (single st.markdown call so container wraps cleanly)
-    pills = "".join(
-        f'<div class="pill">{obj}<span class="pill-count">{cnt}</span></div>'
-        for obj,cnt in sorted(counts.items(),key=lambda x:-x[1])
+    tags = "".join(
+        f'<div class="tag-item"><span>{obj}</span><span class="tag-count">{cnt}</span></div>'
+        for obj, cnt in sorted(counts.items(), key=lambda x: -x[1])
     )
     st.markdown(
-        f'<div class="det-panel">'
-        f'<div class="det-panel-title">Detected classes</div>'
-        f'<div class="pills-wrap">{pills}</div>'
+        f'<div class="class-panel">'
+        f'<div class="class-panel-title">Detected classes</div>'
+        f'<div class="tag-list">{tags}</div>'
         f'</div>',
         unsafe_allow_html=True,
     )
  
-    # Per-detection confidence bars
-    with st.expander("How certain was the AI for each object?", expanded=False):
-        st.markdown('<div style="margin-top:4px">', unsafe_allow_html=True)
-        for d in sorted(dets, key=lambda x:-x["confidence"]):
-            pct=d["confidence"]*100
-            col="#6366f1" if pct>=70 else "#f59e0b" if pct>=50 else "#ef4444"
-            inst=f'<span class="conf-inst">  #{d["instance"]}</span>' if "instance" in d else ""
-            st.markdown(f"""
-            <div class="conf-row">
-              <div class="conf-header">
-                <span class="conf-name">{d['label']}{inst}</span>
-                <span class="conf-pct" style="color:{col}">{pct:.1f}%</span>
-              </div>
-              <div class="conf-track">
-                <div class="conf-fill" style="width:{pct}%;background:{col}"></div>
-              </div>
-            </div>""", unsafe_allow_html=True)
-        st.markdown('</div>', unsafe_allow_html=True)
+    with st.expander("Confidence breakdown", expanded=False):
+        rows_html = []
+        for d in sorted(dets, key=lambda x: -x["confidence"]):
+            pct = d["confidence"] * 100
+            col = "#4A9B8E" if pct >= 70 else "#D97736" if pct >= 50 else "#C95D4B"
+            inst = f'<span class="conf-inst">#{d["instance"]}</span>' if "instance" in d else ""
+            rows_html.append(
+                f'<div class="conf-row">'
+                f'<div class="conf-header">'
+                f'<span class="conf-name">{d["label"]}{inst}</span>'
+                f'<span class="conf-pct" style="color:{col}">{pct:.1f}%</span>'
+                f'</div>'
+                f'<div class="conf-track"><div class="conf-fill" style="width:{pct}%;background:{col}"></div></div>'
+                f'</div>'
+            )
+        st.markdown("".join(rows_html), unsafe_allow_html=True)
  
  
 # ══════════════════════════════════════════════════════════════════════════════
@@ -676,23 +841,22 @@ def render_results(dets, counts, ms):
 # ══════════════════════════════════════════════════════════════════════════════
 def tab_image(model, seg, conf, iou, maxd, multi_on):
     up = st.file_uploader(
-        "Drop an image here or click to browse  ·  JPG  PNG  JPEG  WEBP",
+        "Image file (JPG, PNG, JPEG, WEBP)",
         type=["jpg","png","jpeg","webp"], key="img_up",
         label_visibility="visible"
     )
     if up is None:
         st.markdown("""
-        <div style="text-align:center;padding:3rem 1rem;color:#334155">
-          <div style="font-size:2.5rem;margin-bottom:0.8rem">📂</div>
-          <div style="font-size:0.9rem;font-weight:500;color:#475569">Upload an image to begin detection</div>
-          <div style="font-size:0.78rem;color:#334155;margin-top:0.3rem">Supports JPG, PNG, JPEG, WEBP</div>
+        <div class="empty-frame">
+          <div class="empty-title">Upload an image to inspect</div>
+          <div class="empty-hint">JPG &middot; PNG &middot; JPEG &middot; WEBP</div>
         </div>""", unsafe_allow_html=True)
         return
  
     pil = Image.open(up).convert("RGB")
     bgr = cv2.cvtColor(np.array(pil), cv2.COLOR_RGB2BGR)
  
-    with st.spinner("Analysing your image…"):
+    with st.spinner("Running inference…"):
         t0=time.perf_counter()
         ann,counts,dets=run_inference(bgr,model,conf,iou,seg,maxd,multi_on)
         ms=(time.perf_counter()-t0)*1000
@@ -700,15 +864,14 @@ def tab_image(model, seg, conf, iou, maxd, multi_on):
     ann_rgb = cv2.cvtColor(ann,cv2.COLOR_BGR2RGB)
     col1,col2=st.columns(2,gap="medium")
     with col1:
-        st.markdown('<div class="img-label"><span></span>Original</div>',unsafe_allow_html=True)
+        st.markdown('<div class="frame-label"><span class="dot"></span>Source frame</div>',unsafe_allow_html=True)
         st.image(pil, use_container_width=True)
     with col2:
-        st.markdown('<div class="img-label"><span></span>Detected</div>',unsafe_allow_html=True)
+        st.markdown('<div class="frame-label out"><span class="dot"></span>Annotated output</div>',unsafe_allow_html=True)
         st.image(ann_rgb, use_container_width=True)
  
     render_results(dets,counts,ms)
 
-    # Export downloads
     if dets:
         stem = os.path.splitext(up.name)[0]
         png_buf = io.BytesIO()
@@ -721,13 +884,14 @@ def tab_image(model, seg, conf, iou, maxd, multi_on):
             x1, y1, x2, y2 = d["bbox"]
             writer.writerow([d["label"], round(d["confidence"], 4), x1, y1, x2, y2, d.get("instance", "")])
 
+        st.markdown('<div class="export-label">Exports</div>', unsafe_allow_html=True)
         d1, d2, d3 = st.columns(3)
         with d1:
-            st.download_button("⬇ Download PNG", png_buf.getvalue(), file_name=f"{stem}_detected.png", mime="image/png", use_container_width=True)
+            st.download_button("Download PNG", png_buf.getvalue(), file_name=f"{stem}_detected.png", mime="image/png", use_container_width=True)
         with d2:
-            st.download_button("⬇ Export JSON", json_data, file_name=f"{stem}_detections.json", mime="application/json", use_container_width=True)
+            st.download_button("Export JSON", json_data, file_name=f"{stem}_detections.json", mime="application/json", use_container_width=True)
         with d3:
-            st.download_button("⬇ Export CSV", csv_buf.getvalue(), file_name=f"{stem}_detections.csv", mime="text/csv", use_container_width=True)
+            st.download_button("Export CSV", csv_buf.getvalue(), file_name=f"{stem}_detections.csv", mime="text/csv", use_container_width=True)
  
  
 # ══════════════════════════════════════════════════════════════════════════════
@@ -735,21 +899,20 @@ def tab_image(model, seg, conf, iou, maxd, multi_on):
 # ══════════════════════════════════════════════════════════════════════════════
 def tab_video(model, seg, conf, iou, maxd, multi_on):
     up = st.file_uploader(
-        "Drop a video here or click to browse  ·  MP4  AVI  MOV",
+        "Video file (MP4, AVI, MOV)",
         type=["mp4","avi","mov"], key="vid_up",
         label_visibility="visible"
     )
     if up is None:
         st.markdown("""
-        <div style="text-align:center;padding:3rem 1rem">
-          <div style="font-size:2.5rem;margin-bottom:0.8rem">🎬</div>
-          <div style="font-size:0.9rem;font-weight:500;color:#475569">Upload a video to begin processing</div>
-          <div style="font-size:0.78rem;color:#334155;margin-top:0.3rem">Supports MP4, AVI, MOV</div>
+        <div class="empty-frame">
+          <div class="empty-title">Upload a video to scan</div>
+          <div class="empty-hint">MP4 &middot; AVI &middot; MOV</div>
         </div>""", unsafe_allow_html=True)
         return
  
-    skip = st.slider("Process every Nth frame", 1, 8, 2, 1,
-                     help="1 = checks every single frame (slowest, most accurate). 2–3 = good balance. 4+ = fast scan, may miss brief appearances.")
+    skip = st.slider("Frame stride", 1, 8, 2, 1,
+                     help="1 analyses every frame. Higher values trade temporal detail for speed.")
  
     suffix = os.path.splitext(up.name)[1] or ".mp4"
     with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
@@ -764,7 +927,7 @@ def tab_video(model, seg, conf, iou, maxd, multi_on):
         prog_slot=st.empty()
         stat_slot=st.empty()
  
-    stop_btn=st.button("⏹  Stop", key="vstop")
+    stop_btn=st.button("Stop", key="vstop")
     fidx=0; cumul=defaultdict(int)
  
     try:
@@ -779,46 +942,46 @@ def tab_video(model, seg, conf, iou, maxd, multi_on):
             if total>0:
                 pct=min(fidx/total,1.0)
                 prog_slot.markdown(f"""
-                <div style="margin-bottom:0.8rem">
-                  <div style="font-size:0.68rem;color:#475569;text-transform:uppercase;letter-spacing:1px;margin-bottom:4px">Scanning progress</div>
-                  <div style="background:rgba(99,102,241,0.1);border-radius:4px;height:6px;overflow:hidden">
-                    <div style="width:{pct*100:.1f}%;height:100%;background:linear-gradient(90deg,#6366f1,#c084fc);border-radius:4px;transition:width 0.3s"></div>
+                <div style="margin-bottom:0.85rem">
+                  <div class="stat-title" style="border:none;margin-bottom:4px">Progress</div>
+                  <div style="background:#212429;border-radius:3px;height:5px;overflow:hidden">
+                    <div style="width:{pct*100:.1f}%;height:100%;background:#D97736;border-radius:3px"></div>
                   </div>
-                  <div style="font-size:0.72rem;color:#6366f1;font-family:monospace;margin-top:3px">{fidx}/{total} frames</div>
+                  <div style="font-size:0.72rem;color:#9C978E;font-family:'IBM Plex Mono',monospace;margin-top:4px">{fidx} / {total} frames</div>
                 </div>""", unsafe_allow_html=True)
-            rows="".join(f'<div class="live-stat-row"><span class="k">{o}</span><span class="v">{c}</span></div>'
+            rows="".join(f'<div class="stat-row"><span class="k">{o}</span><span class="v">{c}</span></div>'
                          for o,c in sorted(cumul.items(),key=lambda x:-x[1])[:12])
             stat_slot.markdown(f"""
-            <div class="live-stat">
-              <div class="live-stat-title">Objects spotted so far</div>
+            <div class="stat-box">
+              <div class="stat-title">Cumulative counts</div>
               {rows}
             </div>""", unsafe_allow_html=True)
     finally:
         cap.release()
         if os.path.exists(path):
             os.unlink(path)
-    st.success(f"✅  Done — scanned {fidx} frames")
+    st.success(f"Completed — processed {fidx} frames.")
  
  
 # ══════════════════════════════════════════════════════════════════════════════
 # WEBCAM TAB
 # ══════════════════════════════════════════════════════════════════════════════
 def tab_webcam(model, seg, conf, iou, maxd, multi_on):
-    st.info("📷  Live camera works when running this app on your own computer — not on the web version.")
+    st.info("Live camera capture requires running this app locally with an attached camera.")
  
     if "wc" not in st.session_state: st.session_state.wc=False
     c1,c2,_=st.columns([1,1,4])
     with c1:
-        if st.button("▶  Start", use_container_width=True, key="wstart"):
+        if st.button("Start", use_container_width=True, key="wstart"):
             st.session_state.wc=True
     with c2:
-        if st.button("⏹  Stop", use_container_width=True, key="wstop"):
+        if st.button("Stop", use_container_width=True, key="wstop"):
             st.session_state.wc=False
     if not st.session_state.wc: return
  
     cap=cv2.VideoCapture(0)
     if not cap.isOpened():
-        st.error("❌  Could not open camera — make sure it is connected and not being used by another app")
+        st.error("Could not open camera. Confirm it is connected and not in use by another application.")
         st.session_state.wc=False; return
     cap.set(cv2.CAP_PROP_FRAME_WIDTH,1280)
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT,720)
@@ -838,11 +1001,11 @@ def tab_webcam(model, seg, conf, iou, maxd, multi_on):
             if now-prev>=1.0:
                 fps_v=fc/(now-prev); fc=0; prev=now
                 cv2.putText(ann,f"FPS {fps_v:.1f}",(ann.shape[1]-130,28),
-                            cv2.FONT_HERSHEY_SIMPLEX,0.85,(0,200,255),2,cv2.LINE_AA)
+                            cv2.FONT_HERSHEY_SIMPLEX,0.8,(228,234,237),2,cv2.LINE_AA)
             fslot.image(cv2.cvtColor(ann,cv2.COLOR_BGR2RGB),use_container_width=True)
-            rows="".join(f'<div class="live-stat-row"><span class="k">{o}</span><span class="v">{c}</span></div>'
+            rows="".join(f'<div class="stat-row"><span class="k">{o}</span><span class="v">{c}</span></div>'
                          for o,c in sorted(cnts.items(),key=lambda x:-x[1]))
-            sslot.markdown(f'<div class="live-stat"><div class="live-stat-title">Live counts</div>{rows}</div>',
+            sslot.markdown(f'<div class="stat-box"><div class="stat-title">Live counts</div>{rows}</div>',
                            unsafe_allow_html=True)
     finally:
         cap.release(); sslot.empty()
@@ -854,24 +1017,23 @@ def tab_webcam(model, seg, conf, iou, maxd, multi_on):
 def main():
     seg,conf,iou,maxd,active_file,multi_on=render_sidebar()
  
-    # Hero
     st.markdown("""
-    <div class="hero">
-      <div class="hero-badge">Live · Production Ready</div>
-      <h1>VisionAI · Object Detection & Segmentation</h1>
-      <p>Upload a photo, video, or use your camera — the AI finds and labels every object it recognises</p>
-      <div class="hero-chips">
-        <span class="chip">Sees nearby &amp; distant objects</span>
-        <span class="chip">Auto-brightens dark images</span>
-        <span class="chip">No duplicate labels</span>
-        <span class="chip">80 object types</span>
-        <span class="chip">Colour outlines per object</span>
+    <div class="masthead">
+      <div>
+        <div class="masthead-eyebrow">Computer Vision &middot; YOLOv11</div>
+        <h1>Object Detection &amp; Segmentation</h1>
+        <p class="masthead-sub">Upload a frame, video clip, or live feed to inspect detections, polygon masks, and structured export reports.</p>
+      </div>
+      <div class="masthead-meta">
+        <span class="meta-item">Model <strong>yolo11l</strong></span>
+        <span class="meta-item">Fusion <strong>WBF</strong></span>
+        <span class="meta-item">Classes <strong>80 COCO</strong></span>
       </div>
     </div>""", unsafe_allow_html=True)
  
     model=load_model(active_file)
  
-    t_img,t_vid,t_cam=st.tabs(["📸  Image","🎬  Video","📷  Webcam"])
+    t_img,t_vid,t_cam=st.tabs(["Image","Video","Camera"])
     with t_img: tab_image(model,seg,conf,iou,maxd,multi_on)
     with t_vid: tab_video(model,seg,conf,iou,maxd,multi_on)
     with t_cam: tab_webcam(model,seg,conf,iou,maxd,multi_on)
