@@ -969,13 +969,15 @@ def tab_webcam(model, seg, conf, iou, maxd, multi_on):
     if "live_cam_on" not in st.session_state:
         st.session_state.live_cam_on = False
 
-    b1, b2, _ = st.columns([1.2, 1.2, 4])
+    b1, b2, _ = st.columns([2.4, 1.2, 3.4])
     with b1:
         if st.button("START LIVE CAMERA", type="primary", use_container_width=True, key="live_start"):
             st.session_state.live_cam_on = True
+            st.rerun()
     with b2:
         if st.button("STOP", use_container_width=True, key="live_stop", disabled=not st.session_state.live_cam_on):
             st.session_state.live_cam_on = False
+            st.rerun()
 
     if st.session_state.live_cam_on:
         conf_js = f"{conf:.2f}"
@@ -1207,7 +1209,7 @@ def tab_webcam(model, seg, conf, iou, maxd, multi_on):
         st.caption("Uses your local YOLOv11 weights with OpenCV VideoCapture(0) when running on your computer.")
         if "wc" not in st.session_state:
             st.session_state.wc = False
-        c1, c2, _ = st.columns([1, 1, 4])
+        c1, c2, _ = st.columns([1.5, 1.5, 3.5])
         with c1:
             if st.button("START LOCAL", use_container_width=True, key="wstart"):
                 st.session_state.wc = True
