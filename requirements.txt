@@ -1,10 +1,13 @@
-# YOLOv11 Object Detection & Segmentation — Production Requirements
+# YOLO26 / YOLOv11 Object Detection & Segmentation — Production Requirements
 # Python >= 3.10 recommended
 
 # Core ML
-ultralytics>=8.3.0          # YOLOv11 support
+ultralytics>=8.4.0          # YOLO26 & YOLOv11 support (end-to-end detection & seg)
 torch>=2.2.0
 torchvision>=0.17.0
+
+# Optional high-accuracy Transformer segmentation (needs ~4-8 GB RAM; install locally/GPU only):
+# pip install rfdetr supervision
 
 # Computer Vision
 opencv-python-headless>=4.9.0  # headless for server/cloud deployments

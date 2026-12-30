@@ -1,6 +1,7 @@
-"""YOLOv11 Object Detection & Segmentation — Streamlit app."""
+"""VISION — YOLO26 / YOLOv11 / optional RF-DETR-Seg Object Detection & Segmentation."""
 
 import csv
+import importlib.util
 import io
 import json
 import os
@@ -15,10 +16,12 @@ import torch
 from PIL import Image
 from ultralytics import YOLO
 
+_HAS_RFDETR = importlib.util.find_spec("rfdetr") is not None
+
 torch.classes.__path__ = []
 
 st.set_page_config(
-    page_title="VISION — YOLOv11",
+    page_title="VISION — Detection & Segmentation",
     page_icon="○",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -589,11 +592,16 @@ COCO_CLASSES = [
 ]
 
 MODEL_CATALOG = {
-    "YOLOv11-L · Accurate": "yolo11l",
-    "YOLOv11-M · Balanced": "yolo11m",
-    "YOLOv11-S · Fast": "yolo11s",
-    "YOLOv11-N · Fastest": "yolo11n",
+    "YOLO26-M · Balanced": "yolo26m",
+    "YOLO26-L · Accurate": "yolo26l",
+    "YOLO26-S · Fast": "yolo26s",
+    "YOLO26-N · Fastest": "yolo26n",
+    "YOLOv11-L · Baseline": "yolo11l",
+    "YOLOv11-M · Baseline": "yolo11m",
 }
+if _HAS_RFDETR:
+    MODEL_CATALOG["RF-DETR-Seg M · Transformer"] = "rfdetr-seg-m"
+    MODEL_CATALOG["RF-DETR-Seg L · Transformer"] = "rfdetr-seg-l"
 
 # BGR palette matching dark editorial + crimson accent
 _PALETTE = [
@@ -701,52 +709,148 @@ def _hud(img, counts):
         cv2.putText(img, t, (22, 28 + idx * 20), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (215, 237, 255), 1, cv2.LINE_AA)
 
 
-def run_inference(img_bgr, model, conf=0.35, iou=0.50, segmentation=False, max_det=200, use_multiscale=True):
+def _parse_class_thresholds(raw: str) -> dict[str, float]:
+    """Parse JSON like {'person': 0.55, 'car': 0.45} or lines 'person: 0.55'."""
+    out: dict[str, float] = {}
+    text = (raw or "").strip()
+    if not text:
+        return out
+    try:
+        data = json.loads(text)
+        if isinstance(data, dict):
+            for k, v in data.items():
+                out[str(k).strip().lower()] = max(0.05, min(0.99, float(v)))
+            return out
+    except Exception:
+        pass
+    for line in text.splitlines():
+        if ":" in line:
+            k, v = line.split(":", 1)
+            try:
+                out[k.strip().lower()] = max(0.05, min(0.99, float(v.strip())))
+            except ValueError:
+                continue
+    return out
+
+
+def _run_rfdetr(img_bgr, model, eff_conf, class_thr, default_conf, max_det):
+    """Unified inference path for optional RF-DETR-Seg models."""
+    rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
+    pil_img = Image.fromarray(rgb)
+    h, w = img_bgr.shape[:2]
+    ann = img_bgr.copy()
+    sv_det = model.predict(pil_img, threshold=eff_conf)
+    if sv_det is None or len(sv_det.xyxy) == 0:
+        return ann, {}, []
+
+    masks = getattr(sv_det, "mask", None)
+    overlay = np.zeros_like(ann) if masks is not None else None
+    mask_any = np.zeros((h, w), dtype=bool) if masks is not None else None
+
+    dets, labels = [], []
+    order = np.argsort(-sv_det.confidence)[:max_det]
+    for draw_i, idx in enumerate(order):
+        cls_id = int(sv_det.class_id[idx])
+        score = float(sv_det.confidence[idx])
+        lbl = _label(cls_id)
+        if score < class_thr.get(lbl.lower(), default_conf):
+            continue
+        x1, y1, x2, y2 = map(int, sv_det.xyxy[idx])
+        x1, y1, x2, y2 = max(0, x1), max(0, y1), min(w, x2), min(h, y2)
+        if x2 <= x1 or y2 <= y1:
+            continue
+        col = _color(draw_i)
+        if masks is not None and idx < len(masks):
+            m = masks[idx].astype(bool)
+            if m.shape[:2] != (h, w):
+                m = cv2.resize(m.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST).astype(bool)
+            overlay[m] = col
+            mask_any |= m
+            cnts, _ = cv2.findContours(m.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            cv2.drawContours(ann, cnts, -1, col, 2, cv2.LINE_AA)
+        _draw_box(ann, x1, y1, x2, y2, col, f"#{draw_i + 1} {lbl} {score * 100:.0f}%")
+        labels.append(lbl)
+        dets.append({"label": lbl, "confidence": score, "bbox": (x1, y1, x2, y2), "instance": draw_i + 1})
+
+    if overlay is not None and mask_any.any():
+        blended = cv2.addWeighted(ann, 0.60, overlay, 0.40, 0)
+        ann[mask_any] = blended[mask_any]
+    counts = dict(Counter(labels))
+    _hud(ann, counts)
+    return ann, counts, dets
+
+
+def run_inference(
+    img_bgr,
+    model,
+    conf=0.35,
+    iou=0.50,
+    segmentation=False,
+    max_det=200,
+    use_multiscale=True,
+    class_thresholds: dict[str, float] | None = None,
+):
     if img_bgr.ndim == 2:
         img_bgr = cv2.cvtColor(img_bgr, cv2.COLOR_GRAY2BGR)
     elif img_bgr.shape[2] == 4:
         img_bgr = cv2.cvtColor(img_bgr, cv2.COLOR_RGBA2BGR)
     img_bgr = enhance(img_bgr)
+    class_thr = class_thresholds or {}
+    eff_conf = min([conf, *class_thr.values()]) if class_thr else conf
+
+    # Optional RF-DETR-Seg backend
+    if not isinstance(model, YOLO):
+        return _run_rfdetr(img_bgr, model, eff_conf, class_thr, conf, max_det)
+
     h, w = img_bgr.shape[:2]
     ann = img_bgr.copy()
     dets, labels = [], []
 
     if segmentation:
-        r = model(img_bgr, conf=conf, iou=iou, max_det=max_det, imgsz=1280 if use_multiscale else 640, verbose=False)[0]
+        r = model(img_bgr, conf=eff_conf, iou=iou, max_det=max_det, imgsz=1280 if use_multiscale else 640, verbose=False)[0]
         if r.boxes is None or len(r.boxes) == 0:
             return ann, {}, []
+        kept = []
+        for i, box in enumerate(r.boxes):
+            cf, cls = float(box.conf[0]), int(box.cls[0])
+            lbl = _label(cls)
+            if cf >= class_thr.get(lbl.lower(), conf):
+                kept.append((i, box, cf, lbl))
+        if not kept:
+            return ann, {}, []
         if r.masks is not None:
-            # Blend all masks in one pass instead of copying the full frame per mask
             overlay = np.zeros_like(ann)
             mask_any = np.zeros((h, w), dtype=bool)
-            for i, mt in enumerate(r.masks.data):
-                col = _color(i)
-                m = cv2.resize(mt.cpu().numpy(), (w, h), interpolation=cv2.INTER_LINEAR) > 0.35
+            for out_i, (orig_i, _, _, _) in enumerate(kept):
+                if orig_i >= len(r.masks.data):
+                    continue
+                col = _color(out_i)
+                m = cv2.resize(r.masks.data[orig_i].cpu().numpy(), (w, h), interpolation=cv2.INTER_LINEAR) > 0.35
                 overlay[m] = col
                 mask_any |= m
                 cnts, _ = cv2.findContours(m.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
                 cv2.drawContours(ann, cnts, -1, col, 2, cv2.LINE_AA)
             blended = cv2.addWeighted(ann, 0.60, overlay, 0.40, 0)
             ann[mask_any] = blended[mask_any]
-        for i, box in enumerate(r.boxes):
+        for out_i, (_, box, cf, lbl) in enumerate(kept):
             x1, y1, x2, y2 = map(int, box.xyxy[0])
-            cf, cls = float(box.conf[0]), int(box.cls[0])
-            lbl = _label(cls)
-            _draw_box(ann, x1, y1, x2, y2, _color(i), f"#{i + 1} {lbl} {cf * 100:.0f}%")
+            _draw_box(ann, x1, y1, x2, y2, _color(out_i), f"#{out_i + 1} {lbl} {cf * 100:.0f}%")
             labels.append(lbl)
-            dets.append({"label": lbl, "confidence": cf, "bbox": (x1, y1, x2, y2), "instance": i + 1})
+            dets.append({"label": lbl, "confidence": cf, "bbox": (x1, y1, x2, y2), "instance": out_i + 1})
     else:
         if use_multiscale:
-            b1, s1, l1 = _single(model, img_bgr, conf, iou, max_det, 640)
-            b2, s2, l2 = _single(model, img_bgr, conf, iou, max_det, 1280)
+            b1, s1, l1 = _single(model, img_bgr, eff_conf, iou, max_det, 640)
+            b2, s2, l2 = _single(model, img_bgr, eff_conf, iou, max_det, 1280)
             fb, fs, fl = wbf([b1, b2], [s1, s2], [l1, l2])
         else:
-            fb, fs, fl = _single(model, img_bgr, conf, iou, max_det, 640)
+            fb, fs, fl = _single(model, img_bgr, eff_conf, iou, max_det, 640)
         for box, score, cls_id in zip(fb, fs, fl):
+            lbl = _label(int(cls_id))
+            if float(score) < class_thr.get(lbl.lower(), conf):
+                continue
             x1, y1, x2, y2 = max(0, int(box[0])), max(0, int(box[1])), min(w, int(box[2])), min(h, int(box[3]))
             if x2 <= x1 or y2 <= y1:
                 continue
-            lbl = _label(int(cls_id))
             _draw_box(ann, x1, y1, x2, y2, _color(int(cls_id)), f"{lbl} {score * 100:.0f}%")
             labels.append(lbl)
             dets.append({"label": lbl, "confidence": float(score), "bbox": (x1, y1, x2, y2)})
@@ -759,6 +863,12 @@ def run_inference(img_bgr, model, conf=0.35, iou=0.50, segmentation=False, max_d
 @st.cache_resource(max_entries=1, show_spinner="LOADING MODEL…")
 def load_model(weights_path: str):
     try:
+        if weights_path == "rfdetr-seg-m":
+            from rfdetr import RFDETRSegMedium
+            return RFDETRSegMedium()
+        if weights_path == "rfdetr-seg-l":
+            from rfdetr import RFDETRSegLarge
+            return RFDETRSegLarge()
         return YOLO(weights_path)
     except Exception as e:
         st.error(f"Could not load {weights_path}: {e}")
@@ -772,21 +882,27 @@ def render_sidebar():
     with st.sidebar:
         st.markdown(
             '<div class="sb-brand"><div class="sb-brand-name">VISION</div>'
-            '<div class="sb-brand-tag">YOLOV11 · DET &amp; SEG</div></div>',
+            '<div class="sb-brand-tag">YOLO26 · YOLOV11 · DET &amp; SEG</div></div>',
             unsafe_allow_html=True,
         )
         st.markdown('<div class="sb-sec">MODEL</div>', unsafe_allow_html=True)
         model_label = st.selectbox("MODEL", list(MODEL_CATALOG), index=0, label_visibility="collapsed")
-        seg_on = st.checkbox("SEGMENTATION MASKS", value=False)
-        multi_on = st.checkbox("MULTI-SCALE (640 + 1280)", value=True)
         base = MODEL_CATALOG[model_label]
-        active_file = f"{base}-seg.pt" if seg_on else f"{base}.pt"
+        is_rfdetr = base.startswith("rfdetr-")
+        seg_on = True if is_rfdetr else st.checkbox("SEGMENTATION MASKS", value=False)
+        multi_on = False if is_rfdetr else st.checkbox("MULTI-SCALE (640 + 1280)", value=False)
+        active_file = base if is_rfdetr else (f"{base}-seg.pt" if seg_on else f"{base}.pt")
         st.markdown('<div class="sb-sec">CONTROLS</div>', unsafe_allow_html=True)
         conf = st.slider("CONFIDENCE", 0.10, 0.90, 0.35, 0.05)
         iou = st.slider("IOU THRESHOLD", 0.10, 0.90, 0.50, 0.05)
         maxd = st.slider("MAX DETECTIONS", 10, 500, 200, 10)
-        st.markdown('<div class="sb-foot">* YOLOV11 · CLAHE · WBF<br>* 80 COCO · 1-MODEL CACHE</div>', unsafe_allow_html=True)
-    return seg_on, conf, iou, maxd, active_file, multi_on, base
+        with st.expander("PER-CLASS THRESHOLDS", expanded=False):
+            st.caption("Override confidence per class (JSON or `class: 0.55` lines). Generated by `evaluate.py`.")
+            raw_thr = st.text_area("Overrides", value="", height=76, placeholder="person: 0.55\ncar: 0.45", label_visibility="collapsed")
+        class_thr = _parse_class_thresholds(raw_thr)
+        note = "* RF-DETR-SEG · LOCAL/GPU" if is_rfdetr else "* YOLO26/11 · CLAHE · WBF"
+        st.markdown(f'<div class="sb-foot">{note}<br>* 80 COCO · 1-MODEL CACHE</div>', unsafe_allow_html=True)
+    return seg_on, conf, iou, maxd, active_file, multi_on, base, class_thr
 
 
 def render_results(dets, counts, ms):
@@ -873,7 +989,7 @@ def render_exports(file_name: str, ann_rgb: np.ndarray, dets: list, counts: dict
         st.download_button("EXPORT CSV", csv_buf.getvalue(), file_name=f"{stem}_detections.csv", mime="text/csv", use_container_width=True)
 
 
-def tab_image(model, seg, conf, iou, maxd, multi_on):
+def tab_image(model, seg, conf, iou, maxd, multi_on, class_thr=None):
     up = st.file_uploader("IMAGE · JPG, PNG, JPEG, WEBP", type=["jpg", "png", "jpeg", "webp"], key="img_up")
     if up is None:
         return
@@ -884,7 +1000,7 @@ def tab_image(model, seg, conf, iou, maxd, multi_on):
 
     with st.status("RUNNING INFERENCE…", expanded=False) as status:
         t0 = time.perf_counter()
-        ann, counts, dets = run_inference(bgr, model, conf, iou, seg, maxd, multi_on)
+        ann, counts, dets = run_inference(bgr, model, conf, iou, seg, maxd, multi_on, class_thr)
         ms = (time.perf_counter() - t0) * 1000
         status.update(label=f"DONE · {len(dets)} DETECTIONS · {ms / 1000:.2f}S", state="complete")
 
@@ -906,7 +1022,7 @@ def tab_image(model, seg, conf, iou, maxd, multi_on):
     render_exports(up.name, ann_rgb, dets, counts, ms)
 
 
-def tab_video(model, seg, conf, iou, maxd, multi_on):
+def tab_video(model, seg, conf, iou, maxd, multi_on, class_thr=None):
     up = st.file_uploader("VIDEO · MP4, AVI, MOV", type=["mp4", "avi", "mov"], key="vid_up")
     if up is None:
         return
@@ -942,7 +1058,7 @@ def tab_video(model, seg, conf, iou, maxd, multi_on):
             if fidx % skip != 0:
                 continue
             tf0 = time.perf_counter()
-            ann, cnts, _ = run_inference(frame, model, conf, iou, seg, maxd, multi_on)
+            ann, cnts, _ = run_inference(frame, model, conf, iou, seg, maxd, multi_on, class_thr)
             f_ms = (time.perf_counter() - tf0) * 1000
             processed += 1
             fps = processed / max(time.perf_counter() - t_start, 1e-6)
@@ -962,7 +1078,7 @@ def tab_video(model, seg, conf, iou, maxd, multi_on):
     st.success(f"DONE — {processed} FRAMES IN {time.perf_counter() - t_start:.1f}S.")
 
 
-def tab_webcam(model, seg, conf, iou, maxd, multi_on):
+def tab_webcam(model, seg, conf, iou, maxd, multi_on, class_thr=None):
     """Live camera stream with explicit Start/Stop permission control (runs in browser on cloud)."""
     import streamlit.components.v1 as components
 
@@ -1235,7 +1351,7 @@ def tab_webcam(model, seg, conf, iou, maxd, multi_on):
                 if not ret:
                     break
                 tf0 = time.perf_counter()
-                ann, cnts, _ = run_inference(frame, model, conf, iou, seg, maxd, multi_on)
+                ann, cnts, _ = run_inference(frame, model, conf, iou, seg, maxd, multi_on, class_thr)
                 f_ms = (time.perf_counter() - tf0) * 1000
                 fc += 1
                 now = time.time()
@@ -1251,7 +1367,7 @@ def tab_webcam(model, seg, conf, iou, maxd, multi_on):
 
 
 def main():
-    seg, conf, iou, maxd, active_file, multi_on, base = render_sidebar()
+    seg, conf, iou, maxd, active_file, multi_on, base, class_thr = render_sidebar()
 
     st.markdown(
         f'<div class="masthead">'
@@ -1260,7 +1376,7 @@ def main():
         f'<div class="masthead-meta">'
         f'<span class="meta">MODEL<b>{base.upper()}</b></span>'
         f'<span class="meta">MODE<b class="ok">{"SEGMENTATION" if seg else "DETECTION"}</b></span>'
-        f'<span class="meta">PASS<b>{"WBF 640+1280" if multi_on else "SINGLE 640"}</b></span>'
+        f'<span class="meta">PASS<b>{"WBF 640+1280" if multi_on else "END-TO-END"}</b></span>'
         f'<span class="meta">CLASSES<b>80 COCO</b></span>'
         f'</div></div>',
         unsafe_allow_html=True,
@@ -1269,11 +1385,11 @@ def main():
     model = load_model(active_file)
     t_img, t_vid, t_cam = st.tabs(["IMAGE", "VIDEO", "CAMERA"])
     with t_img:
-        tab_image(model, seg, conf, iou, maxd, multi_on)
+        tab_image(model, seg, conf, iou, maxd, multi_on, class_thr)
     with t_vid:
-        tab_video(model, seg, conf, iou, maxd, multi_on)
+        tab_video(model, seg, conf, iou, maxd, multi_on, class_thr)
     with t_cam:
-        tab_webcam(model, seg, conf, iou, maxd, multi_on)
+        tab_webcam(model, seg, conf, iou, maxd, multi_on, class_thr)
 
 
 if __name__ == "__main__":
