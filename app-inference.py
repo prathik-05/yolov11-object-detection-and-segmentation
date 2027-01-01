@@ -602,18 +602,40 @@ COCO_CLASSES = [
     "hair drier","toothbrush",
 ]
 
-CLASS_PRESETS = {
-    "ALL CLASSES (80)": None,
-    "TRAFFIC & VEHICLES": [0, 1, 2, 3, 5, 7, 9, 11],  # person, bicycle, car, motorcycle, bus, truck, traffic light, stop sign
-    "VEHICLES ONLY": [1, 2, 3, 5, 7],
-    "PEDESTRIANS & RIDERS": [0, 1, 3],
+MODES = {
+    "all": {
+        "title": "ALL OBJECTS",
+        "desc": "80 COCO classes · count per class",
+        "classes": None,
+        "extra": "Count per class",
+    },
+    "traffic": {
+        "title": "TRAFFIC",
+        "desc": "Vehicles & signals · vehicle counts",
+        "classes": [1, 2, 3, 5, 7, 9, 11],
+        "extra": "Vehicle counts",
+    },
+    "people": {
+        "title": "PEOPLE",
+        "desc": "Pedestrians & crowds · people count",
+        "classes": [0],
+        "extra": "People count",
+    },
+    "plate": {
+        "title": "NUMBER PLATE",
+        "desc": "OCR plate text · state check",
+        "classes": [1, 2, 3, 5, 7],
+        "extra": "Plate text & state check",
+    },
 }
 
+VEHICLE_LABELS = {"car", "motorcycle", "bus", "truck", "bicycle"}
+
 MODEL_CATALOG = {
-    "YOLO26-M · Balanced": "yolo26m",
-    "YOLO26-L · Accurate": "yolo26l",
-    "YOLO26-S · Fast": "yolo26s",
-    "YOLO26-N · Fastest": "yolo26n",
+    "YOLO26-N · Fast (Default)": "yolo26n",
+    "YOLO26-S · Balanced": "yolo26s",
+    "YOLO26-M · Higher Precision": "yolo26m",
+    "YOLO26-L · Heavy (GPU)": "yolo26l",
     "YOLOv11-L · Baseline": "yolo11l",
     "YOLOv11-M · Baseline": "yolo11m",
 }
@@ -953,40 +975,99 @@ def load_model(weights_path: str):
 # ══════════════════════════════════════════════════════════════════════════════
 # UI SECTIONS
 # ══════════════════════════════════════════════════════════════════════════════
-def render_sidebar():
+def render_controls_header():
+    """Primary two-control UI: Task switch (Detect / Segment) + 4 clickable Mode cards."""
+    if "app_mode" not in st.session_state:
+        st.session_state.app_mode = "all"
+    if "app_task" not in st.session_state:
+        st.session_state.app_task = "DETECT"
+
+    mode = st.session_state.app_mode
+    is_plate = mode == "plate"
+
+    # Control 1: Task switch (disabled in Number Plate mode — uses Show Vehicle Masks checkbox)
+    c_task, c_extra = st.columns([2.2, 2.8], gap="medium")
+    with c_task:
+        st.markdown('<div class="sb-sec" style="margin-top:0">1 · TASK</div>', unsafe_allow_html=True)
+        task = st.radio(
+            "TASK",
+            ["DETECT", "SEGMENT"],
+            index=0 if st.session_state.app_task == "DETECT" else 1,
+            horizontal=True,
+            disabled=is_plate,
+            label_visibility="collapsed",
+            key="task_switch",
+        )
+        if not is_plate:
+            st.session_state.app_task = task
+    with c_extra:
+        st.markdown('<div class="sb-sec" style="margin-top:0">MODE OPTIONS</div>', unsafe_allow_html=True)
+        if is_plate:
+            show_veh_masks = st.checkbox("SHOW VEHICLE MASKS (YOLO26N-SEG)", value=False, key="plate_veh_masks")
+        else:
+            show_veh_masks = False
+            st.caption("Number Plate mode uses vehicle masks only; switch to Number Plate card for OCR plate reading.")
+
+    # Control 2: 4 clickable Mode cards
+    st.markdown('<div class="sb-sec" style="margin-top:10px">2 · WHAT TO LOOK FOR</div>', unsafe_allow_html=True)
+    cols = st.columns(4, gap="small")
+    for col, (m_key, info) in zip(cols, MODES.items()):
+        active = mode == m_key
+        with col:
+            if st.button(
+                f"{'● ' if active else ''}{info['title']}",
+                key=f"mode_btn_{m_key}",
+                type="primary" if active else "secondary",
+                use_container_width=True,
+                help=info["desc"],
+            ):
+                st.session_state.app_mode = m_key
+                st.rerun()
+            st.markdown(
+                f'<div style="font:500 10px/1.35 var(--micro);color:{"var(--sand)" if active else "var(--muted)"};'
+                f'text-align:center;margin-top:2px;margin-bottom:8px">{info["extra"]}</div>',
+                unsafe_allow_html=True,
+            )
+
+    return st.session_state.app_mode, (st.session_state.app_task == "SEGMENT"), show_veh_masks
+
+
+def render_sidebar(mode: str, seg_on: bool, show_veh_masks: bool):
+    is_plate = mode == "plate"
+    effective_seg = show_veh_masks if is_plate else seg_on
     with st.sidebar:
         st.markdown(
             '<div class="sb-brand"><div class="sb-brand-name">VISION</div>'
-            '<div class="sb-brand-tag">TRAFFIC · ANPR · DET &amp; SEG</div></div>',
+            '<div class="sb-brand-tag">DETECT · SEGMENT · ANPR</div></div>',
             unsafe_allow_html=True,
         )
         st.markdown('<div class="sb-sec">MODEL</div>', unsafe_allow_html=True)
         model_label = st.selectbox("MODEL", list(MODEL_CATALOG), index=0, label_visibility="collapsed")
         base = MODEL_CATALOG[model_label]
         is_rfdetr = base.startswith("rfdetr-")
-        seg_on = True if is_rfdetr else st.checkbox("SEGMENTATION MASKS", value=False)
-        multi_on = False if is_rfdetr else st.checkbox("MULTI-SCALE (WBF)", value=False)
-        retina_on = False if is_rfdetr else st.checkbox("RETINA MASKS (FULL-RES)", value=True, disabled=not seg_on)
-        tta_on = False if is_rfdetr else st.checkbox("TTA (LOW-LIGHT / HARD)", value=False)
-        active_file = base if is_rfdetr else (f"{base}-seg.pt" if seg_on else f"{base}.pt")
+        # Force yolo26n-seg.pt when Segment is selected on default fast model
+        active_file = base if is_rfdetr else (f"{base}-seg.pt" if effective_seg else f"{base}.pt")
 
-        st.markdown('<div class="sb-sec">SPEED &amp; PRECISION</div>', unsafe_allow_html=True)
+        st.markdown('<div class="sb-sec">INFERENCE</div>', unsafe_allow_html=True)
         imgsz = st.select_slider("RESOLUTION (IMGSZ)", options=[320, 480, 640, 960, 1280], value=640)
-        preset_name = st.selectbox("CLASS PRESET", list(CLASS_PRESETS), index=0)
-        classes_filter = CLASS_PRESETS[preset_name]
+        multi_on = False if (is_rfdetr or is_plate) else st.checkbox("MULTI-SCALE (WBF)", value=False, disabled=is_plate)
+        retina_on = False if is_rfdetr else st.checkbox("RETINA MASKS (FULL-RES)", value=True, disabled=not effective_seg)
+        tta_on = False if is_rfdetr else st.checkbox("TTA (LOW-LIGHT)", value=False)
 
-        st.markdown('<div class="sb-sec">CONTROLS</div>', unsafe_allow_html=True)
+        st.markdown('<div class="sb-sec">THRESHOLDS</div>', unsafe_allow_html=True)
         conf = st.slider("CONFIDENCE", 0.10, 0.90, 0.35, 0.05)
         iou = st.slider("IOU THRESHOLD", 0.10, 0.90, 0.50, 0.05)
         maxd = st.slider("MAX DETECTIONS", 10, 500, 200, 10)
-        with st.expander("PER-CLASS THRESHOLDS", expanded=False):
-            st.caption("Override confidence per class (JSON or `class: 0.55` lines). Generated by `evaluate.py`.")
-            raw_thr = st.text_area("Overrides", value="", height=76, placeholder="person: 0.55\ncar: 0.45", label_visibility="collapsed")
-        class_thr = _parse_class_thresholds(raw_thr)
-        note = "* RF-DETR-SEG · LOCAL/GPU" if is_rfdetr else f"* {_DEVICE.upper()}{' · FP16' if _USE_HALF else ''} · CLAHE · WBF"
-        st.markdown(f'<div class="sb-foot">{note}<br>* LOCAL-ONLY · ZERO RETENTION<br>* 80 COCO · 1-MODEL CACHE</div>', unsafe_allow_html=True)
+        with st.expander("PER-CLASS OVERRIDES", expanded=False):
+            st.caption("JSON or `class: 0.55` lines (from `evaluate.py`).")
+            raw_thr = st.text_area("Overrides", value="", height=76, placeholder="person: 0.55\ncar: 0.45", label_visibility="collapsed", disabled=is_plate)
+        class_thr = {} if is_plate else _parse_class_thresholds(raw_thr)
+        note = "* RF-DETR-SEG · LOCAL/GPU" if is_rfdetr else f"* {_DEVICE.upper()}{' · FP16' if _USE_HALF else ''} · LAZY 1-MODEL CACHE"
+        st.markdown(f'<div class="sb-foot">{note}<br>* LOCAL-ONLY · IN-MEMORY</div>', unsafe_allow_html=True)
     return {
-        "seg": seg_on,
+        "mode": mode,
+        "seg": effective_seg,
+        "show_veh_masks": show_veh_masks,
         "conf": conf,
         "iou": iou,
         "maxd": maxd,
@@ -997,12 +1078,11 @@ def render_sidebar():
         "imgsz": imgsz,
         "retina_masks": retina_on,
         "use_tta": tta_on,
-        "classes": classes_filter,
-        "preset_name": preset_name,
+        "classes": MODES[mode]["classes"],
     }
 
 
-def render_results(dets, counts, ms):
+def render_results(dets, counts, ms, mode: str = "all"):
     if not dets:
         st.warning("NO DETECTIONS FOUND. TRY LOWERING CONFIDENCE.")
         return
@@ -1017,9 +1097,17 @@ def render_results(dets, counts, ms):
     fps = 1000.0 / ms if ms > 0 else 0.0
     fps_str = f"{fps:.1f}" if fps >= 1 else f"{fps:.2f}"
 
+    if mode == "traffic":
+        veh_total = sum(v for k, v in counts.items() if k in VEHICLE_LABELS)
+        lead_label, lead_val = "VEHICLES", veh_total
+    elif mode == "people":
+        lead_label, lead_val = "PEOPLE COUNT", counts.get("person", 0)
+    else:
+        lead_label, lead_val = "DETECTIONS", total
+
     st.markdown(
         f'<div class="kpi-strip">'
-        f'<div class="kpi-cell"><div class="kpi-label">DETECTIONS</div><div class="kpi-val red">{total}</div></div>'
+        f'<div class="kpi-cell"><div class="kpi-label">{lead_label}</div><div class="kpi-val red">{lead_val}</div></div>'
         f'<div class="kpi-cell"><div class="kpi-label">CLASSES</div><div class="kpi-val">{len(counts)}</div></div>'
         f'<div class="kpi-cell"><div class="kpi-label">MEAN CONF.</div><div class="kpi-val sage">{avg_conf:.1f}<span class="kpi-unit">%</span></div></div>'
         f'<div class="kpi-cell"><div class="kpi-label">INFERENCE</div><div class="kpi-val sand">{time_str}</div></div>'
@@ -1093,11 +1181,12 @@ def render_exports(file_name: str, ann_rgb: np.ndarray, dets: list, counts: dict
         st.download_button("EXPORT CSV", csv_buf.getvalue(), file_name=f"{stem}_detections.csv", mime="text/csv", use_container_width=True)
 
 
-def tab_image(model, cfg):
+def tab_image(cfg):
     up = st.file_uploader("IMAGE · JPG, PNG, JPEG, WEBP", type=["jpg", "png", "jpeg", "webp"], key="img_up")
     if up is None:
         return
 
+    model = load_model(cfg["active_file"])
     pil = Image.open(up).convert("RGB")
     w, h = pil.size
     bgr = cv2.cvtColor(np.array(pil), cv2.COLOR_RGB2BGR)
@@ -1124,7 +1213,7 @@ def tab_image(model, cfg):
     ann_rgb = cv2.cvtColor(ann, cv2.COLOR_BGR2RGB)
     view = st.radio("VIEW", ["ANNOTATED", "SIDE BY SIDE"], horizontal=True, label_visibility="collapsed", key="img_view")
     if view == "ANNOTATED":
-        st.markdown(f'<div class="plate-bar"><span class="plate-name">ANNOTATED</span><span class="plate-spec">{w} × {h} PX · IMGSZ {cfg["imgsz"]}</span></div>', unsafe_allow_html=True)
+        st.markdown(f'<div class="plate-bar"><span class="plate-name">ANNOTATED</span><span class="plate-spec">{w} × {h} PX · {cfg["active_file"]} · IMGSZ {cfg["imgsz"]}</span></div>', unsafe_allow_html=True)
         st.image(ann_rgb, use_container_width=True)
     else:
         col1, col2 = st.columns(2, gap="medium")
@@ -1135,11 +1224,11 @@ def tab_image(model, cfg):
             st.markdown(f'<div class="plate-bar"><span class="plate-name">DETECTED</span><span class="plate-spec">{len(dets)} OBJECTS</span></div>', unsafe_allow_html=True)
             st.image(ann_rgb, use_container_width=True)
 
-    render_results(dets, counts, ms)
+    render_results(dets, counts, ms, mode=cfg["mode"])
     render_exports(up.name, ann_rgb, dets, counts, ms)
 
 
-def tab_anpr(model, cfg):
+def tab_anpr(cfg):
     """Confidential Traffic Enforcement — Automatic Number Plate Recognition (ANPR)."""
     ocr_ready = has_ocr()
     st.markdown(
@@ -1178,6 +1267,7 @@ def tab_anpr(model, cfg):
     w, h = pil.size
     bgr = cv2.cvtColor(np.array(pil), cv2.COLOR_RGB2BGR)
 
+    model = load_model(cfg["active_file"])
     with st.status("SCANNING VEHICLES & NUMBER PLATES…", expanded=False) as status:
         t0 = time.perf_counter()
         ann, plates, vehicles, telem = detect_number_plates(
@@ -1192,6 +1282,8 @@ def tab_anpr(model, cfg):
             use_tta=cfg["use_tta"],
             device=_DEVICE,
             half=_USE_HALF,
+            show_vehicle_masks=cfg["show_veh_masks"],
+            retina_masks=cfg["retina_masks"],
         )
         ms = (time.perf_counter() - t0) * 1000
         status.update(label=f"DONE · {telem['vehicles_found']} VEHICLES · {telem['plates_read']} PLATES READ · {ms / 1000:.2f}S", state="complete")
@@ -1312,10 +1404,12 @@ def tab_anpr(model, cfg):
         st.download_button("EXPORT AUDIT CSV", csv_buf.getvalue(), file_name=f"{stem}_anpr_audit.csv", mime="text/csv", use_container_width=True)
 
 
-def tab_video(model, cfg):
+def tab_video(cfg):
     up = st.file_uploader("VIDEO · MP4, AVI, MOV", type=["mp4", "avi", "mov"], key="vid_up")
     if up is None:
         return
+
+    model = load_model(cfg["active_file"])
 
     c1, c2 = st.columns([3, 1])
     with c1:
@@ -1637,6 +1731,8 @@ def tab_webcam(model, seg, conf, iou, maxd, multi_on, class_thr=None):
                 st.session_state.wc = False
         if not st.session_state.wc:
             return
+        if model is None:
+            model = load_model("yolo26n.pt")
         cap = cv2.VideoCapture(0)
         if not cap.isOpened():
             st.error("COULD NOT OPEN LOCAL CAMERA.")
@@ -1670,39 +1766,49 @@ def tab_webcam(model, seg, conf, iou, maxd, multi_on, class_thr=None):
 
 
 def main():
-    cfg = render_sidebar()
-
     st.markdown(
-        f'<div class="masthead">'
-        f'<div class="masthead-top"><span class="wordmark">VISION</span>'
-        f'<span class="kicker"><b>●</b> CONFIDENTIAL · LOCAL-ONLY · ZERO RETENTION</span></div>'
-        f'<h1>TRAFFIC VISION &amp; <span class="hl">ANPR</span></h1>'
-        f'<div class="masthead-meta">'
-        f'<span class="meta">MODEL<b>{cfg["base"].upper()}</b></span>'
-        f'<span class="meta">MODE<b class="ok">{"SEGMENTATION" if cfg["seg"] else "DETECTION"}</b></span>'
-        f'<span class="meta">IMGSZ<b>{cfg["imgsz"]}</b></span>'
-        f'<span class="meta">PASS<b>{"WBF MULTI-SCALE" if cfg["multi_on"] else "END-TO-END"}</b></span>'
-        f'<span class="meta">DEVICE<b class="ok">{_DEVICE.upper()}{" FP16" if _USE_HALF else ""}</b></span>'
-        f'</div></div>',
+        '<div class="masthead">'
+        '<div class="masthead-top"><span class="wordmark">VISION</span>'
+        '<span class="kicker"><b>●</b> IN-MEMORY · LAZY 1-MODEL CACHE</span></div>'
+        '<h1>OBJECT DETECTION &amp; <span class="hl">SEGMENTATION</span></h1>'
+        '</div>',
         unsafe_allow_html=True,
     )
 
-    model = load_model(cfg["active_file"])
-    t_img, t_anpr, t_vid, t_cam = st.tabs(["IMAGE", "NUMBER PLATES", "VIDEO", "CAMERA"])
+    mode, seg_on, show_veh_masks = render_controls_header()
+    cfg = render_sidebar(mode, seg_on, show_veh_masks)
+
+    st.markdown(
+        f'<div class="masthead-meta" style="margin-top:4px;margin-bottom:16px">'
+        f'<span class="meta">MODE<b>{MODES[mode]["title"]}</b></span>'
+        f'<span class="meta">MODEL<b>{cfg["active_file"]}</b></span>'
+        f'<span class="meta">TASK<b class="ok">{"VEHICLE MASKS + OCR" if (mode == "plate" and show_veh_masks) else ("ANPR OCR" if mode == "plate" else ("SEGMENT" if cfg["seg"] else "DETECT"))}</b></span>'
+        f'<span class="meta">IMGSZ<b>{cfg["imgsz"]}</b></span>'
+        f'<span class="meta">DEVICE<b class="ok">{_DEVICE.upper()}{" FP16" if _USE_HALF else ""}</b></span>'
+        f'</div>',
+        unsafe_allow_html=True,
+    )
+
+    t_img, t_vid, t_cam = st.tabs(["IMAGE", "VIDEO", "CAMERA"])
     with t_img:
-        tab_image(model, cfg)
-    with t_anpr:
-        tab_anpr(model, cfg)
+        if mode == "plate":
+            tab_anpr(cfg)
+        else:
+            tab_image(cfg)
     with t_vid:
-        tab_video(model, cfg)
+        if mode == "plate":
+            st.info("Video ANPR runs frame-by-frame best on a local GPU. Switch to IMAGE for Number Plate OCR, or choose All Objects / Traffic / People for video.")
+        else:
+            tab_video(cfg)
     with t_cam:
+        st.caption("Live browser camera uses lightweight TF.js COCO-SSD (80 classes) — Detect/Segment, YOLO26 weights, IMGSZ, and Number Plate OCR are disabled in browser preview.")
         tab_webcam(
-            model,
-            cfg["seg"],
+            None,
+            False,
             cfg["conf"],
             cfg["iou"],
             cfg["maxd"],
-            cfg["multi_on"],
+            False,
             cfg["class_thr"],
         )
 

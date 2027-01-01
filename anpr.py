@@ -464,6 +464,8 @@ def detect_number_plates(
     use_tta: bool = False,
     device: str = "cpu",
     half: bool = False,
+    show_vehicle_masks: bool = False,
+    retina_masks: bool = True,
 ) -> tuple[np.ndarray, list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     """Run hybrid traffic ANPR pipeline on a BGR frame.
 
@@ -484,8 +486,9 @@ def detect_number_plates(
     if engine is None and _OCR_ERROR:
         errors.append(f"OCR unavailable: {_OCR_ERROR}")
 
-    # Stage 1: Detect vehicles (never silently swallow errors)
+    # Stage 1: Detect (or segment) vehicles (never silently swallow errors)
     vehicles: list[dict[str, Any]] = []
+    vehicle_masks: list[np.ndarray] = []
     try:
         with torch.inference_mode():
             r = vehicle_model(
@@ -494,13 +497,15 @@ def detect_number_plates(
                 iou=iou,
                 imgsz=imgsz,
                 classes=sorted(VEHICLE_CLASS_IDS),
+                retina_masks=retina_masks if show_vehicle_masks else False,
                 augment=use_tta,
                 half=half,
                 device=device,
                 verbose=False,
             )[0]
         if r.boxes is not None and len(r.boxes) > 0:
-            for b in r.boxes:
+            has_masks = show_vehicle_masks and getattr(r, "masks", None) is not None
+            for i, b in enumerate(r.boxes):
                 cls_id = int(b.cls[0])
                 v_conf = float(b.conf[0])
                 vx1, vy1, vx2, vy2 = map(int, b.xyxy[0])
@@ -512,6 +517,11 @@ def detect_number_plates(
                         "confidence": round(v_conf, 4),
                         "bbox": [vx1, vy1, vx2, vy2],
                     })
+                    if has_masks and i < len(r.masks.data):
+                        m_raw = r.masks.data[i].cpu().numpy()
+                        if m_raw.shape[:2] != (h, w):
+                            m_raw = cv2.resize(m_raw, (w, h), interpolation=cv2.INTER_LINEAR)
+                        vehicle_masks.append(m_raw > 0.45)
     except Exception as exc:
         errors.append(f"Vehicle detection error: {exc}")
 
@@ -593,6 +603,19 @@ def detect_number_plates(
                     raw_plates.append(best_cv)
 
     plates = _dedupe_plates(raw_plates)
+
+    # Draw optional vehicle instance masks behind plate overlays
+    if show_vehicle_masks and vehicle_masks:
+        overlay = np.zeros_like(ann)
+        mask_any = np.zeros((h, w), dtype=bool)
+        for m in vehicle_masks:
+            overlay[m] = (138, 175, 143)
+            mask_any |= m
+            cnts, _ = cv2.findContours(m.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            cv2.drawContours(ann, cnts, -1, (138, 175, 143), 2, cv2.LINE_AA)
+        if mask_any.any():
+            blended = cv2.addWeighted(ann, 0.65, overlay, 0.35, 0)
+            ann[mask_any] = blended[mask_any]
 
     # Draw vehicles softly (sage outline)
     for v in vehicles:
