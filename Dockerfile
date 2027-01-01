@@ -12,23 +12,19 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libglib2.0-0 \
     && rm -rf /var/lib/apt/lists/*
 
-# Non-root user required by Hugging Face Spaces
-RUN useradd -m -u 1000 user
-USER user
-ENV HOME=/home/user \
-    PATH=/home/user/.local/bin:$PATH
+# Install Python dependencies globally so any runtime UID can import them
+WORKDIR /app
 
-WORKDIR $HOME/app
-
-COPY --chown=user requirements.txt .
+COPY requirements.txt .
 RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir torch torchvision --index-url https://download.pytorch.org/whl/cpu && \
     pip install --no-cache-dir -r requirements.txt
 
-COPY --chown=user . $HOME/app
+COPY . /app
 
-EXPOSE 8501
+# Non-root friendly permissions while keeping packages importable by root or any UID
+RUN chmod -R a+rX /app /tmp
 
-HEALTHCHECK CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8501/_stcore/health')" || exit 1
+EXPOSE 80 8501
 
-CMD ["streamlit", "run", "app-inference.py", "--server.port=8501", "--server.address=0.0.0.0", "--server.headless=true"]
+CMD ["sh", "-c", "streamlit run app-inference.py --server.port=${PORT:-80} --server.address=0.0.0.0 --server.headless=true --server.enableCORS=false --server.enableXsrfProtection=false"]
