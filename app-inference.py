@@ -1792,7 +1792,10 @@ def main():
     t_img, t_vid, t_cam = st.tabs(["IMAGE", "VIDEO", "CAMERA"])
     with t_img:
         if mode == "plate":
-            tab_anpr(cfg)
+            try:
+                tab_anpr(cfg)
+            except Exception as exc:
+                st.error(f"Number Plate pipeline error: {exc}")
         else:
             tab_image(cfg)
     with t_vid:

@@ -287,7 +287,7 @@ def _ocr_crop(crop_bgr: np.ndarray, engine) -> tuple[str, float, str, bool]:
             ys = [p[1] for p in box]
             items.append((min(ys), min(xs), str(txt), float(score)))
         # Handle 2-line motorcycle/commercial plates cleanly
-        avg_h = max(12.0, float(np.median([max(p[1] for p in b) - min(p[1] for b in b) for b, _, _ in res])))
+        avg_h = max(12.0, float(np.median([max(p[1] for p in b) - min(p[1] for p in b) for b, _, _ in res])))
         items.sort(key=lambda t: (round(t[0] / (avg_h * 0.7)), t[1]))
         joined = "".join(t[2] for t in items)
         avg_conf = float(np.mean([t[3] for t in items]))
