@@ -50,6 +50,40 @@ def _load_yolo_labels(label_path: Path, w: int, h: int) -> list[tuple[int, list[
     return items
 
 
+def _compute_ap(preds_sorted, num_gt: int, iou_thr: float = 0.50) -> float:
+    """All-point interpolated Average Precision (AP@iou_thr)."""
+    if num_gt == 0:
+        return 1.0 if not preds_sorted else 0.0
+    if not preds_sorted:
+        return 0.0
+    tp = np.zeros(len(preds_sorted), dtype=float)
+    fp = np.zeros(len(preds_sorted), dtype=float)
+    matched = set()
+    for i, (img_id, _score, box, gt_boxes) in enumerate(preds_sorted):
+        best_iou, best_j = 0.0, -1
+        for j, gb in enumerate(gt_boxes):
+            if (img_id, j) in matched:
+                continue
+            v = _iou_xyxy(box, gb)
+            if v > best_iou:
+                best_iou, best_j = v, j
+        if best_iou >= iou_thr and best_j >= 0:
+            matched.add((img_id, best_j))
+            tp[i] = 1.0
+        else:
+            fp[i] = 1.0
+    cum_tp = np.cumsum(tp)
+    cum_fp = np.cumsum(fp)
+    rec = cum_tp / float(num_gt)
+    prec = cum_tp / np.maximum(cum_tp + cum_fp, 1e-9)
+    mrec = np.concatenate(([0.0], rec, [1.0]))
+    mpre = np.concatenate(([0.0], prec, [0.0]))
+    for i in range(mpre.size - 1, 0, -1):
+        mpre[i - 1] = max(mpre[i - 1], mpre[i])
+    idx = np.where(mrec[1:] != mrec[:-1])[0]
+    return float(np.sum((mrec[idx + 1] - mrec[idx]) * mpre[idx + 1]))
+
+
 def _best_threshold_from_pr(preds, num_gt, iou_thr=0.5, min_precision=0.0):
     """Sweep confidence thresholds on PR curve; pick highest-F1 (or highest-recall >= min_precision)."""
     if num_gt == 0:
@@ -98,6 +132,7 @@ def main():
     ap.add_argument("--images", required=True, help="Held-out test images directory")
     ap.add_argument("--labels", required=True, help="YOLO format labels directory (empty .txt for negative images)")
     ap.add_argument("--iou", type=float, default=0.50, help="IoU match threshold")
+    ap.add_argument("--imgsz", type=int, default=640, help="Inference image size")
     ap.add_argument("--target-precision", type=float, default=0.95)
     ap.add_argument("--target-recall", type=float, default=0.90)
     ap.add_argument("--out", default="thresholds.json", help="Output JSON of optimal per-class thresholds")
@@ -144,7 +179,7 @@ def main():
                     for i in range(len(sv_det.xyxy))
                 ]
             else:
-                r = model(str(p), conf=0.10, iou=0.50, verbose=False)[0]
+                r = model(str(p), conf=0.10, iou=0.50, imgsz=args.imgsz, verbose=False)[0]
                 preds = []
                 if r.boxes is not None:
                     for b in r.boxes:
@@ -155,24 +190,27 @@ def main():
 
     all_classes = sorted(set(gt_counts) | set(per_cls_preds))
     thresholds = {}
-    precs, recs = [], []
-    print(f"\nEvaluation: {args.model} on {len(img_paths)} images @ IoU {args.iou:.2f}")
-    print(f"{'CLASS':<20} {'GT':>5} {'THR':>6} {'PREC':>7} {'REC':>7} {'F1':>7}")
-    print("-" * 58)
+    precs, recs, aps = [], [], []
+    print(f"\nEvaluation: {args.model} on {len(img_paths)} images @ IoU {args.iou:.2f} (imgsz={args.imgsz})")
+    print(f"{'CLASS':<20} {'GT':>5} {'THR':>6} {'AP@50':>7} {'PREC':>7} {'REC':>7} {'F1':>7}")
+    print("-" * 66)
     for c in all_classes:
         name = names.get(c, str(c))
         preds_sorted = sorted(per_cls_preds[c], key=lambda x: -x[1])
+        ap50 = _compute_ap(preds_sorted, gt_counts[c], iou_thr=args.iou)
         thr, prec, rec, f1 = _best_threshold_from_pr(preds_sorted, gt_counts[c], iou_thr=args.iou)
         thresholds[name.lower()] = thr
         if gt_counts[c] > 0:
             precs.append(prec)
             recs.append(rec)
-        print(f"{name:<20} {gt_counts[c]:>5} {thr:>6.2f} {prec*100:>6.1f}% {rec*100:>6.1f}% {f1*100:>6.1f}%")
+            aps.append(ap50)
+        print(f"{name:<20} {gt_counts[c]:>5} {thr:>6.2f} {ap50*100:>6.1f}% {prec*100:>6.1f}% {rec*100:>6.1f}% {f1*100:>6.1f}%")
 
     mp = float(np.mean(precs)) if precs else 0.0
     mr = float(np.mean(recs)) if recs else 0.0
-    print("-" * 58)
-    print(f"MACRO AVG            P={mp*100:.1f}%  R={mr*100:.1f}%")
+    map50 = float(np.mean(aps)) if aps else 0.0
+    print("-" * 66)
+    print(f"MACRO AVG            mAP@50={map50*100:.1f}%  P={mp*100:.1f}%  R={mr*100:.1f}%")
     ok = mp >= args.target_precision and mr >= args.target_recall
     print(f"TARGET (P>={args.target_precision*100:.0f}%, R>={args.target_recall*100:.0f}%): {'PASS' if ok else 'NOT MET'}")
 

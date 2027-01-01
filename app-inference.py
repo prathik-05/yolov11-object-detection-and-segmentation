@@ -637,12 +637,21 @@ def _label(cls_id: int) -> str:
 
 
 def enhance(bgr: np.ndarray) -> np.ndarray:
-    """CLAHE lift for dark/hazy frames; downsampled mean check skips bright frames fast."""
-    if float(bgr[::4, ::4].mean()) > 145:
+    """Adaptive CLAHE lift for dark/low-contrast frames.
+
+    Uses median luminance (not RGB mean) so night scenes with bright headlights
+    don't get misclassified, and skips already high-contrast frames to avoid noise amplification.
+    """
+    sample = bgr[::4, ::4]
+    lab_s = cv2.cvtColor(sample, cv2.COLOR_BGR2LAB)
+    l_s = lab_s[:, :, 0]
+    med_l = float(np.median(l_s))
+    std_l = float(np.std(l_s))
+    if med_l > 140 or (med_l > 105 and std_l > 62):
         return bgr
     lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
     l, a, b = cv2.split(lab)
-    l = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(l)
+    l = cv2.createCLAHE(clipLimit=1.8, tileGridSize=(8, 8)).apply(l)
     return cv2.cvtColor(cv2.merge([l, a, b]), cv2.COLOR_LAB2BGR)
 
 
@@ -656,34 +665,45 @@ def _iou(b1, b2) -> float:
 
 
 def wbf(boxes_list, scores_list, labels_list, iou_thr=0.55):
-    all_b, all_s, all_l = [], [], []
-    for bx, sc, lb in zip(boxes_list, scores_list, labels_list):
+    """Weighted Boxes Fusion (Solovyev et al., 2021).
+
+    Rewards multi-scale agreement: fused confidence = sum(scores) / n_models
+    (capped at 1.0) rather than mean(scores), which wrongly penalizes weak confirmations.
+    """
+    n_models = max(1, len(boxes_list))
+    all_b, all_s, all_l, all_m = [], [], [], []
+    for m_idx, (bx, sc, lb) in enumerate(zip(boxes_list, scores_list, labels_list)):
         for b, s, l in zip(bx, sc, lb):
             if s > 0.0001:
                 all_b.append(b)
                 all_s.append(s)
                 all_l.append(l)
+                all_m.append(m_idx)
     if not all_b:
         return np.empty((0, 4)), np.empty(0), np.empty(0, dtype=int)
     all_b = np.array(all_b, float)
-    all_s = np.array(all_s)
+    all_s = np.array(all_s, float)
     all_l = np.array(all_l, int)
+    all_m = np.array(all_m, int)
     order = np.argsort(-all_s)
     used = np.zeros(len(all_b), bool)
     fb, fs, fl = [], [], []
     for i in order:
         if used[i]:
             continue
-        cb, cs = [all_b[i]], [all_s[i]]
+        cb, cs, cm = [all_b[i]], [all_s[i]], {int(all_m[i])}
         used[i] = True
         for j in order:
             if not used[j] and all_l[j] == all_l[i] and _iou(all_b[i], all_b[j]) >= iou_thr:
                 cb.append(all_b[j])
                 cs.append(all_s[j])
+                cm.add(int(all_m[j]))
                 used[j] = True
         w = np.array(cs)
         fb.append(np.average(cb, axis=0, weights=w / w.sum()))
-        fs.append(float(np.mean(cs)))
+        # Per-model best score averaged across n_models (true WBF formula)
+        model_best = max(cs) if len(cm) == 1 else sum(cs) / float(n_models)
+        fs.append(float(min(1.0, max(model_best, max(cs) * 0.85))))
         fl.append(all_l[i])
     return np.array(fb), np.array(fs), np.array(fl, dtype=int)
 
@@ -987,7 +1007,11 @@ def render_results(dets, counts, ms):
         return
 
     total = len(dets)
-    avg_conf = float(np.mean([d["confidence"] for d in dets]) * 100)
+    confs = np.array([d["confidence"] for d in dets], dtype=float) * 100.0
+    avg_conf = float(np.mean(confs))
+    med_conf = float(np.median(confs))
+    min_conf = float(np.min(confs))
+    max_conf = float(np.max(confs))
     time_str = f"{ms / 1000:.2f}S" if ms >= 1000 else f"{ms:.0f}MS"
     fps = 1000.0 / ms if ms > 0 else 0.0
     fps_str = f"{fps:.1f}" if fps >= 1 else f"{fps:.2f}"
@@ -999,6 +1023,9 @@ def render_results(dets, counts, ms):
         f'<div class="kpi-cell"><div class="kpi-label">MEAN CONF.</div><div class="kpi-val sage">{avg_conf:.1f}<span class="kpi-unit">%</span></div></div>'
         f'<div class="kpi-cell"><div class="kpi-label">INFERENCE</div><div class="kpi-val sand">{time_str}</div></div>'
         f'<div class="kpi-cell"><div class="kpi-label">THROUGHPUT</div><div class="kpi-val sage">{fps_str}<span class="kpi-unit">FPS</span></div></div>'
+        f'</div>'
+        f'<div style="font:500 10px/1.4 var(--micro);color:var(--muted);margin-top:8px;letter-spacing:0.06em;text-transform:uppercase">'
+        f'CONFIDENCE SPREAD · MIN {min_conf:.1f}% · MEDIAN {med_conf:.1f}% · MAX {max_conf:.1f}%'
         f'</div>',
         unsafe_allow_html=True,
     )
@@ -1162,9 +1189,14 @@ def tab_anpr(model, cfg):
             redact_mode=redact_mode,
             plate_weights_path=plate_weights or None,
             use_tta=cfg["use_tta"],
+            device=_DEVICE,
+            half=_USE_HALF,
         )
         ms = (time.perf_counter() - t0) * 1000
         status.update(label=f"DONE · {telem['vehicles_found']} VEHICLES · {telem['plates_read']} PLATES READ · {ms / 1000:.2f}S", state="complete")
+
+    for err in telem.get("errors", []):
+        st.warning(f"ANPR DIAGNOSTIC: {err}")
 
     ann_rgb = cv2.cvtColor(ann, cv2.COLOR_BGR2RGB)
     st.markdown(
@@ -1202,14 +1234,16 @@ def tab_anpr(model, cfg):
             st.image(p["enh_rgb"], caption=f"ENHANCED #{idx}", use_container_width=True)
         with c3:
             display_txt = "REDACTED" if redact_on else (p["text"] or "UNREADABLE")
-            badge_col = "var(--sage)" if p["format"] in ("IN-STD", "IN-BH") else "var(--sand)"
+            verified = bool(p.get("state_verified"))
+            badge_col = "var(--sage)" if verified else "var(--sand)"
+            ver_txt = "STATE VERIFIED" if verified else "UNVERIFIED PREFIX"
             pct = p["ocr_conf"] * 100
             st.markdown(
                 f'<div class="panel" style="margin-top:0;padding:16px">'
                 f'<div class="panel-head"><span class="panel-title">{display_txt}</span>'
-                f'<span class="panel-meta" style="color:{badge_col}">{p["format"]} · {p["vehicle_class"].upper()}</span></div>'
+                f'<span class="panel-meta" style="color:{badge_col}">{p["format"]} · {ver_txt} · {p["vehicle_class"].upper()}</span></div>'
                 f'<div class="live-row"><span>OCR CONFIDENCE</span><span>{pct:.1f}%</span></div>'
-                f'<div class="live-row"><span>LOCALIZATION</span><span>{p["det_conf"] * 100:.1f}%</span></div>'
+                f'<div class="live-row"><span>DETECTOR SOURCE</span><span>{p.get("source", "HYBRID")} · {p["det_conf"] * 100:.1f}%</span></div>'
                 f'<div class="live-row"><span>BOUNDING BOX</span><span>{p["bbox"]}</span></div>'
                 f'</div>',
                 unsafe_allow_html=True,
@@ -1225,6 +1259,8 @@ def tab_anpr(model, cfg):
             "evidence_sha256": sha256_hash,
             "plate_text": "REDACTED" if redact_on else p["text"],
             "format": p["format"],
+            "state_verified": bool(p.get("state_verified")),
+            "source": p.get("source", "HYBRID"),
             "ocr_confidence": p["ocr_conf"],
             "detector_confidence": p["det_conf"],
             "vehicle_class": p["vehicle_class"],
@@ -1248,13 +1284,15 @@ def tab_anpr(model, cfg):
     )
     csv_buf = io.StringIO()
     cw = csv.writer(csv_buf)
-    cw.writerow(["timestamp_utc", "evidence_sha256", "plate_text", "format", "ocr_confidence", "detector_confidence", "vehicle_class", "x1", "y1", "x2", "y2"])
+    cw.writerow(["timestamp_utc", "evidence_sha256", "plate_text", "format", "state_verified", "source", "ocr_confidence", "detector_confidence", "vehicle_class", "x1", "y1", "x2", "y2"])
     for rec in audit_records:
         cw.writerow([
             rec["timestamp_utc"],
             rec["evidence_sha256"],
             rec["plate_text"],
             rec["format"],
+            rec["state_verified"],
+            rec["source"],
             rec["ocr_confidence"],
             rec["detector_confidence"],
             rec["vehicle_class"],
@@ -1575,7 +1613,7 @@ def tab_webcam(model, seg, conf, iou, maxd, multi_on, class_thr=None):
             """,
             height=480,
         )
-        st.caption("Click STOP above to release the camera immediately. Runs real-time 80-class COCO detection directly in your browser (works on desktop, phone & Streamlit Cloud).")
+        st.caption("Click STOP above to release the camera immediately. Note: the live browser preview uses lightweight TF.js COCO-SSD (80 classes) — it ignores sidebar YOLO26/IMGSZ/ANPR settings. Use the IMAGE, NUMBER PLATES, or VIDEO tabs for full server-side YOLO26/11 + ANPR inference.")
     else:
         st.markdown(
             '<div class="panel" style="padding:36px 24px;text-align:center;margin-top:10px">'

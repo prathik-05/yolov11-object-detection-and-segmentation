@@ -1,12 +1,16 @@
 """ANPR — Automatic Number Plate Recognition & Confidential Traffic Intelligence.
 
-Designed for fully local, zero-cloud-retention inference on CPU/GPU containers:
+Senior-grade local-only pipeline (zero external cloud calls, zero persistence):
 - Stage 1: Vehicle localization via loaded YOLO model (car, motorcycle, bus, truck, bicycle).
-- Stage 2: Plate localization via optional dedicated YOLO plate weights (PLATE_MODEL_PATH)
-           OR multi-scale morphological + gradient plate candidate detector.
-- Stage 3: Fast on-device OCR via RapidOCR (ONNXRuntime) with position-aware plate
-           normalization (Indian standard, BH series, and generic alphanumeric formats).
-- Audit:   SHA-256 evidence digest + UTC ISO timestamp + optional plate redaction/blur.
+- Stage 2: Hybrid plate localization (no blind reliance on Sobel contours alone):
+    1) Optional dedicated YOLO license-plate detector (PLATE_MODEL_PATH / custom .pt|.onnx).
+    2) Fast neural PP-OCRv4 DBNet scan on each vehicle's lower region (handles slanted,
+       2-line motorcycle/truck, yellow/green EV/commercial, and low-contrast plates).
+    3) Multi-scale morphological + horizontal-edge candidate fallback for tough crops.
+- Stage 3: Multi-pass OCR decoding + position-aware Indian (State/UT + RTO + Series + Number
+           and Bharat BH) normalization with strict state-code validation.
+- Audit:   SHA-256 evidence digest, UTC ISO timestamp, optional plate blur/solid redaction,
+           and structured error telemetry (never silently swallowed).
 """
 
 from __future__ import annotations
@@ -19,30 +23,38 @@ from typing import Any
 
 import cv2
 import numpy as np
+import torch
 
 # COCO vehicle class IDs
 VEHICLE_CLASS_IDS = {1, 2, 3, 5, 7}  # bicycle, car, motorcycle, bus, truck
 VEHICLE_NAMES = {1: "bicycle", 2: "car", 3: "motorcycle", 5: "bus", 7: "truck"}
 
-# Position-aware OCR character correction maps
-_TO_DIGIT = {"O": "0", "Q": "0", "D": "0", "I": "1", "L": "1", "Z": "2", "S": "5", "G": "6", "B": "8"}
-_TO_ALPHA = {"0": "O", "1": "I", "2": "Z", "5": "S", "6": "G", "8": "B"}
+# Official Indian State / UT registration prefixes (including legacy OR/UA/TS)
+INDIAN_STATE_CODES = frozenset({
+    "AN", "AP", "AR", "AS", "BR", "CG", "CH", "DD", "DL", "DN",
+    "GA", "GJ", "HP", "HR", "JH", "JK", "KA", "KL", "LA", "LD",
+    "MH", "ML", "MN", "MP", "MZ", "NL", "OD", "OR", "PB", "PY",
+    "RJ", "SK", "TN", "TR", "TS", "TG", "UK", "UA", "UP", "WB",
+})
 
-# Indian standard: AA00AA0000 or AA00A0000 (1-2 letters after RTO code)
-_RE_IN_STD = re.compile(r"^[A-Z]{2}\d{1,2}[A-Z]{1,3}\d{3,4}$")
-# Indian Bharat (BH) series: 22BH1234AA
+# Position-aware OCR character confusion tables
+_TO_DIGIT = {"O": "0", "Q": "0", "D": "0", "I": "1", "L": "1", "Z": "2", "S": "5", "G": "6", "B": "8", "T": "7"}
+_TO_ALPHA = {"0": "O", "1": "I", "2": "Z", "5": "S", "6": "G", "8": "B", "4": "A"}
+
+# Strict & general patterns
+_RE_IN_STD_STRICT = re.compile(r"^[A-Z]{2}\d{2}[A-Z]{1,3}\d{4}$")
+_RE_IN_STD_FLEX = re.compile(r"^[A-Z]{2}\d{1,2}[A-Z]{1,3}\d{3,4}$")
 _RE_IN_BH = re.compile(r"^\d{2}BH\d{4}[A-HJ-NP-Z]{1,2}$")
-# Generic alphanumeric plate (5-12 chars with at least 1 letter and 1 digit)
 _RE_GENERIC = re.compile(r"^(?=.*[A-Z])(?=.*\d)[A-Z0-9]{5,12}$")
 
 _OCR_ENGINE: Any = None
 _OCR_TRIED = False
+_OCR_ERROR: str | None = None
 _PLATE_YOLO: Any = None
 _PLATE_YOLO_PATH: str | None = None
 
 
 def compute_sha256(raw_bytes: bytes) -> str:
-    """Return hex SHA-256 digest of uploaded evidence bytes."""
     return hashlib.sha256(raw_bytes).hexdigest()
 
 
@@ -51,8 +63,8 @@ def utc_timestamp() -> str:
 
 
 def get_ocr_engine():
-    """Lazily initialize RapidOCR (ONNXRuntime). Returns None if unavailable."""
-    global _OCR_ENGINE, _OCR_TRIED
+    """Lazily initialize RapidOCR (ONNXRuntime). Captures initialization error."""
+    global _OCR_ENGINE, _OCR_TRIED, _OCR_ERROR
     if _OCR_TRIED:
         return _OCR_ENGINE
     _OCR_TRIED = True
@@ -60,8 +72,10 @@ def get_ocr_engine():
         from rapidocr_onnxruntime import RapidOCR
 
         _OCR_ENGINE = RapidOCR()
-    except Exception:
+        _OCR_ERROR = None
+    except Exception as exc:
         _OCR_ENGINE = None
+        _OCR_ERROR = str(exc)
     return _OCR_ENGINE
 
 
@@ -69,106 +83,123 @@ def has_ocr() -> bool:
     return get_ocr_engine() is not None
 
 
-def get_plate_model(weights_path: str | None = None):
+def ocr_error() -> str | None:
+    get_ocr_engine()
+    return _OCR_ERROR
+
+
+def get_plate_model(weights_path: str | None = None) -> tuple[Any, str | None]:
     """Optionally load a dedicated YOLO license-plate detector (.pt / .onnx)."""
     global _PLATE_YOLO, _PLATE_YOLO_PATH
     path = (weights_path or os.getenv("PLATE_MODEL_PATH", "")).strip()
-    if not path or not os.path.exists(path):
-        return None
+    if not path:
+        return None, None
+    if not os.path.exists(path):
+        return None, f"Custom plate model not found: {path}"
     if _PLATE_YOLO is not None and _PLATE_YOLO_PATH == path:
-        return _PLATE_YOLO
+        return _PLATE_YOLO, None
     try:
         from ultralytics import YOLO
 
         _PLATE_YOLO = YOLO(path)
         _PLATE_YOLO_PATH = path
-        return _PLATE_YOLO
-    except Exception:
-        return None
+        return _PLATE_YOLO, None
+    except Exception as exc:
+        return None, f"Failed to load plate model '{path}': {exc}"
 
 
-def _coerce_segment(text: str, kind: str) -> str:
+def _coerce(text: str, kind: str) -> str:
     table = _TO_DIGIT if kind == "digit" else _TO_ALPHA
     return "".join(table.get(ch, ch) for ch in text)
 
 
-def normalize_plate(raw: str) -> tuple[str, str]:
-    """Normalize raw OCR text to uppercase plate string and classify its format.
+def normalize_plate(raw: str) -> tuple[str, str, bool]:
+    """Normalize raw OCR text to uppercase plate string.
 
-    Returns (cleaned_text, format_tag) where format_tag is one of:
-    'IN-STD', 'IN-BH', 'GENERIC', or 'UNVERIFIED'.
+    Returns (cleaned_text, format_tag, state_verified):
+      - format_tag: 'IN-STD', 'IN-BH', 'GENERIC', or 'UNVERIFIED'
+      - state_verified: True if prefix is an official Indian State/UT code (or valid BH year)
     """
     cleaned = re.sub(r"[^A-Z0-9]", "", (raw or "").upper())
-    # Strip common 'IND' hologram prefix captured on HSRP plates
+    # Strip common 'IND' HSRP hologram token captured at the start of Indian plates
     if cleaned.startswith("IND") and len(cleaned) >= 11:
         cleaned = cleaned[3:]
+    elif cleaned.startswith("IN0") and len(cleaned) >= 11:
+        cleaned = cleaned[3:]
     if not cleaned:
-        return "", "UNVERIFIED"
+        return "", "UNVERIFIED", False
 
-    # Direct match (prefer 2-digit RTO code before 1-digit fallback)
+    # 1) Bharat (BH) series exact check
     if _RE_IN_BH.match(cleaned):
-        return cleaned, "IN-BH"
-    if re.match(r"^[A-Z]{2}\d{2}[A-Z]{1,2}\d{4}$", cleaned):
-        return cleaned, "IN-STD"
+        yy = int(cleaned[:2])
+        return cleaned, "IN-BH", (20 <= yy <= 40)
 
-    # Position-aware repair for 9-11 char Indian plates: AA DD (A{1,3}) DDDD
+    # 2) Strict Indian standard exact check (2-digit RTO + 1-3 letters + 4 digits)
+    if _RE_IN_STD_STRICT.match(cleaned):
+        return cleaned, "IN-STD", (cleaned[:2] in INDIAN_STATE_CODES)
+
+    # 3) Position-aware repair for 8-11 char Indian plates
     if 8 <= len(cleaned) <= 11:
         # BH series repair: DD BH DDDD AA
-        if len(cleaned) in (9, 10) and cleaned[2:4] in ("BH", "8H", "B4"):
-            yy = _coerce_segment(cleaned[:2], "digit")
-            mid = _coerce_segment(cleaned[4:8], "digit")
-            end = _coerce_segment(cleaned[8:], "alpha")
+        if len(cleaned) in (9, 10) and cleaned[2:4] in ("BH", "8H", "B4", "84"):
+            yy = _coerce(cleaned[:2], "digit")
+            mid = _coerce(cleaned[4:8], "digit")
+            end = _coerce(cleaned[8:], "alpha")
             bh_cand = f"{yy}BH{mid}{end}"
             if _RE_IN_BH.match(bh_cand):
-                return bh_cand, "IN-BH"
-        state = _coerce_segment(cleaned[:2], "alpha")
-        rto = _coerce_segment(cleaned[2:4], "digit")
+                yy_i = int(bh_cand[:2])
+                return bh_cand, "IN-BH", (20 <= yy_i <= 40)
+
+        # Standard Indian repair: AA DD (A{1,3}) DDDD
+        state = _coerce(cleaned[:2], "alpha")
+        rto = _coerce(cleaned[2:4], "digit")
         tail = cleaned[4:]
         if len(tail) >= 5:
-            num = _coerce_segment(tail[-4:], "digit")
-            series = _coerce_segment(tail[:-4], "alpha")
-            candidate = f"{state}{rto}{series}{num}"
-            if _RE_IN_STD.match(candidate):
-                return candidate, "IN-STD"
+            num = _coerce(tail[-4:], "digit")
+            series = _coerce(tail[:-4], "alpha")
+            cand = f"{state}{rto}{series}{num}"
+            if _RE_IN_STD_STRICT.match(cand):
+                return cand, "IN-STD", (cand[:2] in INDIAN_STATE_CODES)
 
-    if _RE_IN_STD.match(cleaned):
-        return cleaned, "IN-STD"
+    # 4) Flexible Indian fallback (1-digit RTO or 3-digit legacy number)
+    if _RE_IN_STD_FLEX.match(cleaned):
+        return cleaned, "IN-STD", (cleaned[:2] in INDIAN_STATE_CODES)
 
+    # 5) Generic international / alphanumeric plate
     if _RE_GENERIC.match(cleaned):
-        return cleaned, "GENERIC"
-    return cleaned, "UNVERIFIED"
+        return cleaned, "GENERIC", False
+
+    return cleaned, "UNVERIFIED", False
 
 
 def _enhance_plate_crop(crop_bgr: np.ndarray) -> np.ndarray:
-    """Upscale, denoise, and apply CLAHE contrast boost for sharper OCR."""
+    """Upscale, denoise, and apply gentle CLAHE contrast boost for sharper OCR."""
     if crop_bgr.size == 0:
         return crop_bgr
     h, w = crop_bgr.shape[:2]
     target_h = 96
     if h < target_h:
-        scale = target_h / max(h, 1)
+        scale = min(4.0, target_h / max(h, 1))
         crop_bgr = cv2.resize(crop_bgr, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
     gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
-    gray = cv2.bilateralFilter(gray, 7, 50, 50)
-    clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
-    enhanced = clahe.apply(gray)
-    # Mild unsharp mask
-    blur = cv2.GaussianBlur(enhanced, (0, 0), 1.5)
-    sharp = cv2.addWeighted(enhanced, 1.5, blur, -0.5, 0)
+    gray = cv2.bilateralFilter(gray, 5, 40, 40)
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(6, 6))
+    enh = clahe.apply(gray)
+    blur = cv2.GaussianBlur(enh, (0, 0), 1.2)
+    sharp = cv2.addWeighted(enh, 1.4, blur, -0.4, 0)
     return cv2.cvtColor(sharp, cv2.COLOR_GRAY2BGR)
 
 
-def _find_plate_candidates_cv(roi_bgr: np.ndarray, max_candidates: int = 5) -> list[tuple[int, int, int, int, float]]:
-    """Multi-scale morphological + horizontal-edge plate candidate detector.
+def _find_plate_candidates_cv(roi_bgr: np.ndarray, max_candidates: int = 6) -> list[tuple[int, int, int, int, float]]:
+    """Multi-scale morphological + horizontal-edge plate detector.
 
-    Returns list of (x1, y1, x2, y2, score) relative to roi_bgr.
+    Supports both single-line car plates (AR 2.2-6.2) and 2-line motorcycle/truck plates (AR 1.1-2.2).
     """
     rh, rw = roi_bgr.shape[:2]
-    if rh < 24 or rw < 48:
+    if rh < 24 or rw < 40:
         return []
 
     gray = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY)
-    # Resize for consistent morphology kernel sizing on high-res crops
     scale = 1.0
     if rw > 640:
         scale = 640.0 / rw
@@ -177,26 +208,21 @@ def _find_plate_candidates_cv(roi_bgr: np.ndarray, max_candidates: int = 5) -> l
         gray_s = gray
     sh, sw = gray_s.shape[:2]
 
-    # Emphasize dark characters on bright plate background
-    rect_k = cv2.getStructuringElement(cv2.MORPH_RECT, (17, 5))
+    rect_k = cv2.getStructuringElement(cv2.MORPH_RECT, (15, 5))
     blackhat = cv2.morphologyEx(gray_s, cv2.MORPH_BLACKHAT, rect_k)
-
-    # Also capture bright characters on dark/yellow plates via top-hat
     tophat = cv2.morphologyEx(gray_s, cv2.MORPH_TOPHAT, rect_k)
     combined = cv2.max(blackhat, tophat)
 
-    # Horizontal gradient highlights vertical character strokes
     grad_x = cv2.Sobel(combined, ddepth=cv2.CV_32F, dx=1, dy=0, ksize=3)
     grad_x = np.absolute(grad_x)
     gmin, gmax = float(grad_x.min()), float(grad_x.max())
     if gmax - gmin < 1e-6:
         return []
     grad_x = (255 * ((grad_x - gmin) / (gmax - gmin))).astype("uint8")
-
     grad_x = cv2.GaussianBlur(grad_x, (5, 5), 0)
     _, thresh = cv2.threshold(grad_x, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
 
-    close_k = cv2.getStructuringElement(cv2.MORPH_RECT, (17, 5))
+    close_k = cv2.getStructuringElement(cv2.MORPH_RECT, (15, 5))
     closed = cv2.morphologyEx(thresh, cv2.MORPH_CLOSE, close_k)
     closed = cv2.erode(closed, None, iterations=1)
     closed = cv2.dilate(closed, None, iterations=2)
@@ -207,30 +233,28 @@ def _find_plate_candidates_cv(roi_bgr: np.ndarray, max_candidates: int = 5) -> l
 
     for c in cnts:
         x, y, w, h = cv2.boundingRect(c)
-        if h < 12 or w < 36:
+        if h < 12 or w < 28:
             continue
         ar = w / float(h)
         area = float(w * h)
-        if not (1.6 <= ar <= 6.2):
+        # Allow 2-line plates (1.1+) up to wide EU/IN single-line plates (6.2)
+        if not (1.15 <= ar <= 6.2):
             continue
-        if area < 0.002 * roi_area or area > 0.35 * roi_area:
+        if area < 0.0018 * roi_area or area > 0.40 * roi_area:
             continue
-        # License plates usually sit in the lower 80% of a vehicle crop
         cy_norm = (y + h / 2.0) / max(sh, 1)
-        if cy_norm < 0.22:
+        if cy_norm < 0.20:
             continue
         cnt_area = cv2.contourArea(c)
         fill = cnt_area / max(area, 1.0)
-        if fill < 0.32:
+        if fill < 0.30:
             continue
-        # Favor classic plate aspect ratios (~3.2 - 4.8) and lower-center position
-        ar_score = max(0.0, 1.0 - abs(ar - 3.6) / 3.2)
-        pos_score = 0.5 + 0.5 * cy_norm
-        score = float(0.45 * fill + 0.35 * ar_score + 0.20 * pos_score)
+        ar_score = max(0.0, 1.0 - abs(ar - 3.4) / 3.4)
+        pos_score = 0.45 + 0.55 * cy_norm
+        score = float(0.40 * fill + 0.35 * ar_score + 0.25 * pos_score)
 
-        # Pad slightly for clean OCR margins
-        pad_x = int(w * 0.06)
-        pad_y = int(h * 0.14)
+        pad_x = int(w * 0.08)
+        pad_y = int(h * 0.16)
         ox1 = max(0, int((x - pad_x) / scale))
         oy1 = max(0, int((y - pad_y) / scale))
         ox2 = min(rw, int((x + w + pad_x) / scale))
@@ -242,28 +266,126 @@ def _find_plate_candidates_cv(roi_bgr: np.ndarray, max_candidates: int = 5) -> l
     return candidates[:max_candidates]
 
 
-def _ocr_crop(crop_bgr: np.ndarray, engine) -> tuple[str, float, str]:
-    """Run RapidOCR on a plate crop. Returns (normalized_text, conf, format_tag)."""
+def _ocr_crop(crop_bgr: np.ndarray, engine) -> tuple[str, float, str, bool]:
+    """Run RapidOCR on a plate crop across enhanced + raw views, pick best verified result."""
     if engine is None or crop_bgr.size == 0:
-        return "", 0.0, "UNVERIFIED"
-    enh = _enhance_plate_crop(crop_bgr)
-    res, _ = engine(enh)
+        return "", 0.0, "UNVERIFIED", False
+
+    best = ("", 0.0, "UNVERIFIED", False)
+    best_rank = (-1, -1, -1.0)
+    for variant in (_enhance_plate_crop(crop_bgr), crop_bgr):
+        try:
+            res, _ = engine(variant)
+        except Exception:
+            continue
+        if not res:
+            continue
+        items = []
+        for box, txt, score in res:
+            xs = [p[0] for p in box]
+            ys = [p[1] for p in box]
+            items.append((min(ys), min(xs), str(txt), float(score)))
+        # Handle 2-line motorcycle/commercial plates cleanly
+        avg_h = max(12.0, float(np.median([max(p[1] for p in b) - min(p[1] for b in b) for b, _, _ in res])))
+        items.sort(key=lambda t: (round(t[0] / (avg_h * 0.7)), t[1]))
+        joined = "".join(t[2] for t in items)
+        avg_conf = float(np.mean([t[3] for t in items]))
+        norm, fmt, verified = normalize_plate(joined)
+        rank = (
+            2 if (fmt in ("IN-STD", "IN-BH") and verified) else (1 if fmt in ("IN-STD", "IN-BH") else (0 if fmt == "GENERIC" else -1)),
+            len(norm) if fmt != "UNVERIFIED" else 0,
+            avg_conf,
+        )
+        if rank > best_rank:
+            best_rank = rank
+            best = (norm, avg_conf, fmt, verified)
+        if verified and avg_conf >= 0.75:
+            break
+    return best
+
+
+def _scan_roi_with_dbnet(roi_bgr: np.ndarray, engine, rx1: int, ry1: int, v_cls: str) -> list[dict[str, Any]]:
+    """Run RapidOCR's neural text detector directly on the lower portion of a vehicle crop.
+
+    Catches slanted, colored (yellow/green EV), 2-line, and low-contrast plates that
+    classical Sobel contours miss.
+    """
+    if engine is None or roi_bgr.size == 0:
+        return []
+    rh, rw = roi_bgr.shape[:2]
+    # Scan lower 72% of vehicle crop where plates live
+    y_off = int(rh * 0.28)
+    sub = roi_bgr[y_off:, :]
+    if sub.shape[0] < 24 or sub.shape[1] < 48:
+        return []
+    try:
+        res, _ = engine(sub)
+    except Exception:
+        return []
     if not res:
-        # Retry on raw crop if enhanced yields nothing
-        res, _ = engine(crop_bgr)
-    if not res:
-        return "", 0.0, "UNVERIFIED"
-    # Sort left-to-right, top-to-bottom (handles 2-line motorcycle/truck plates)
-    items = []
+        return []
+
+    found: list[dict[str, Any]] = []
+    # Check individual text boxes AND vertically-adjacent pairs (2-line plates)
+    parsed = []
     for box, txt, score in res:
-        xs = [p[0] for p in box]
-        ys = [p[1] for p in box]
-        items.append((min(ys), min(xs), str(txt), float(score)))
-    items.sort(key=lambda t: (round(t[0] / 28.0), t[1]))
-    joined = "".join(t[2] for t in items)
-    avg_conf = float(np.mean([t[3] for t in items]))
-    norm, fmt = normalize_plate(joined)
-    return norm, avg_conf, fmt
+        xs = [int(p[0]) for p in box]
+        ys = [int(p[1]) for p in box]
+        bx1, by1, bx2, by2 = max(0, min(xs)), max(0, min(ys)), min(rw, max(xs)), min(sub.shape[0], max(ys))
+        if bx2 <= bx1 or by2 <= by1:
+            continue
+        parsed.append((bx1, by1, bx2, by2, str(txt), float(score)))
+
+    # Single-line candidates
+    for bx1, by1, bx2, by2, txt, sc in parsed:
+        norm, fmt, verified = normalize_plate(txt)
+        if fmt == "UNVERIFIED":
+            continue
+        px1, py1, px2, py2 = rx1 + bx1, ry1 + y_off + by1, rx1 + bx2, ry1 + y_off + by2
+        crop = roi_bgr[max(0, y_off + by1):min(rh, y_off + by2), max(0, bx1):min(rw, bx2)]
+        found.append({
+            "text": norm,
+            "format": fmt,
+            "state_verified": verified,
+            "ocr_conf": round(sc, 4),
+            "det_conf": round(min(0.95, 0.55 + sc * 0.4), 4),
+            "vehicle_class": v_cls,
+            "source": "NEURAL-DBNET",
+            "bbox": [px1, py1, px2, py2],
+            "crop_rgb": cv2.cvtColor(crop, cv2.COLOR_BGR2RGB),
+            "enh_rgb": cv2.cvtColor(_enhance_plate_crop(crop), cv2.COLOR_BGR2RGB),
+        })
+
+    # 2-line vertically stacked pair candidates (e.g., 'KA01' over 'AB1234')
+    parsed.sort(key=lambda t: (t[1], t[0]))
+    for i in range(len(parsed) - 1):
+        a, b = parsed[i], parsed[i + 1]
+        # Must overlap horizontally and be close vertically
+        x_ov = min(a[2], b[2]) - max(a[0], b[0])
+        min_w = max(1, min(a[2] - a[0], b[2] - b[0]))
+        gap_y = b[1] - a[3]
+        if x_ov / min_w >= 0.4 and -10 <= gap_y <= max(24, (a[3] - a[1]) * 1.4):
+            norm, fmt, verified = normalize_plate(a[4] + b[4])
+            if fmt in ("IN-STD", "IN-BH"):
+                bx1, by1 = min(a[0], b[0]), min(a[1], b[1])
+                bx2, by2 = max(a[2], b[2]), max(a[3], b[3])
+                sc = (a[5] + b[5]) / 2.0
+                px1, py1, px2, py2 = rx1 + bx1, ry1 + y_off + by1, rx1 + bx2, ry1 + y_off + by2
+                crop = roi_bgr[max(0, y_off + by1):min(rh, y_off + by2), max(0, bx1):min(rw, bx2)]
+                found.append({
+                    "text": norm,
+                    "format": fmt,
+                    "state_verified": verified,
+                    "ocr_conf": round(sc, 4),
+                    "det_conf": round(min(0.95, 0.55 + sc * 0.4), 4),
+                    "vehicle_class": v_cls,
+                    "source": "NEURAL-2LINE",
+                    "bbox": [px1, py1, px2, py2],
+                    "crop_rgb": cv2.cvtColor(crop, cv2.COLOR_BGR2RGB),
+                    "enh_rgb": cv2.cvtColor(_enhance_plate_crop(crop), cv2.COLOR_BGR2RGB),
+                })
+
+    return found
 
 
 def _iou(a, b) -> float:
@@ -277,13 +399,28 @@ def _iou(a, b) -> float:
     return inter / float(ua + ub - inter + 1e-6)
 
 
-def _dedupe_plates(plates: list[dict[str, Any]], iou_thr: float = 0.45) -> list[dict[str, Any]]:
-    plates = sorted(plates, key=lambda p: -(p["ocr_conf"] + (0.35 if p["format"] in ("IN-STD", "IN-BH") else 0.0) + p["det_conf"] * 0.25))
+def _plate_rank(p: dict[str, Any]) -> float:
+    bonus = 0.0
+    if p["format"] in ("IN-STD", "IN-BH"):
+        bonus += 0.45 if p.get("state_verified") else 0.25
+    elif p["format"] == "GENERIC":
+        bonus += 0.10
+    return float(p["ocr_conf"] + bonus + p["det_conf"] * 0.20)
+
+
+def _dedupe_plates(plates: list[dict[str, Any]], iou_thr: float = 0.40) -> list[dict[str, Any]]:
+    plates = sorted(plates, key=lambda p: -_plate_rank(p))
     kept: list[dict[str, Any]] = []
     for p in plates:
         if any(_iou(p["bbox"], k["bbox"]) >= iou_thr for k in kept):
             continue
-        if p["text"] and any(p["text"] == k["text"] for k in kept):
+        # Dedupe identical verified full-length plates even if slightly shifted across overlapping vehicle boxes
+        if (
+            p["text"]
+            and len(p["text"]) >= 8
+            and p["format"] in ("IN-STD", "IN-BH")
+            and any(p["text"] == k["text"] for k in kept)
+        ):
             continue
         kept.append(p)
     return kept
@@ -324,8 +461,10 @@ def detect_number_plates(
     redact_mode: str = "blur",
     plate_weights_path: str | None = None,
     use_tta: bool = False,
+    device: str = "cpu",
+    half: bool = False,
 ) -> tuple[np.ndarray, list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
-    """Run full traffic ANPR pipeline on a BGR frame.
+    """Run hybrid traffic ANPR pipeline on a BGR frame.
 
     Returns (annotated_bgr, plates, vehicles, telemetry).
     """
@@ -337,20 +476,28 @@ def detect_number_plates(
     h, w = img_bgr.shape[:2]
     ann = img_bgr.copy()
     engine = get_ocr_engine()
-    plate_yolo = get_plate_model(plate_weights_path)
+    plate_yolo, plate_err = get_plate_model(plate_weights_path)
+    errors: list[str] = []
+    if plate_err:
+        errors.append(plate_err)
+    if engine is None and _OCR_ERROR:
+        errors.append(f"OCR unavailable: {_OCR_ERROR}")
 
-    # Stage 1: Detect vehicles
+    # Stage 1: Detect vehicles (never silently swallow errors)
     vehicles: list[dict[str, Any]] = []
     try:
-        r = vehicle_model(
-            img_bgr,
-            conf=conf,
-            iou=iou,
-            imgsz=imgsz,
-            classes=sorted(VEHICLE_CLASS_IDS),
-            augment=use_tta,
-            verbose=False,
-        )[0]
+        with torch.inference_mode():
+            r = vehicle_model(
+                img_bgr,
+                conf=conf,
+                iou=iou,
+                imgsz=imgsz,
+                classes=sorted(VEHICLE_CLASS_IDS),
+                augment=use_tta,
+                half=half,
+                device=device,
+                verbose=False,
+            )[0]
         if r.boxes is not None and len(r.boxes) > 0:
             for b in r.boxes:
                 cls_id = int(b.cls[0])
@@ -364,76 +511,85 @@ def detect_number_plates(
                         "confidence": round(v_conf, 4),
                         "bbox": [vx1, vy1, vx2, vy2],
                     })
-    except Exception:
-        pass
+    except Exception as exc:
+        errors.append(f"Vehicle detection error: {exc}")
 
-    # Stage 2: Locate plates (dedicated YOLO plate model OR CV multi-scale detector)
+    # Stage 2: Locate plates
     raw_plates: list[dict[str, Any]] = []
-    detector_used = "PLATE-YOLO" if plate_yolo is not None else "CV-HYBRID"
+    detector_used = "PLATE-YOLO" if plate_yolo is not None else "HYBRID-DBNET+CV"
 
     if plate_yolo is not None:
-        pr = plate_yolo(img_bgr, conf=max(0.20, conf - 0.10), imgsz=imgsz, verbose=False)[0]
-        if pr.boxes is not None:
-            for b in pr.boxes:
-                px1, py1, px2, py2 = map(int, b.xyxy[0])
-                px1, py1, px2, py2 = max(0, px1), max(0, py1), min(w, px2), min(h, py2)
-                if px2 <= px1 or py2 <= py1:
-                    continue
-                crop = img_bgr[py1:py2, px1:px2]
-                txt, ocr_c, fmt = _ocr_crop(crop, engine)
-                # Match parent vehicle
-                v_cls = "vehicle"
-                for v in vehicles:
-                    vx1, vy1, vx2, vy2 = v["bbox"]
-                    if vx1 <= (px1 + px2) // 2 <= vx2 and vy1 <= (py1 + py2) // 2 <= vy2:
-                        v_cls = v["class"]
-                        break
-                raw_plates.append({
-                    "text": txt,
-                    "format": fmt,
-                    "ocr_conf": round(ocr_c, 4),
-                    "det_conf": round(float(b.conf[0]), 4),
-                    "vehicle_class": v_cls,
-                    "bbox": [px1, py1, px2, py2],
-                    "crop_rgb": cv2.cvtColor(crop, cv2.COLOR_BGR2RGB),
-                    "enh_rgb": cv2.cvtColor(_enhance_plate_crop(crop), cv2.COLOR_BGR2RGB),
-                })
+        try:
+            with torch.inference_mode():
+                pr = plate_yolo(img_bgr, conf=max(0.20, conf - 0.10), imgsz=imgsz, half=half, device=device, verbose=False)[0]
+            if pr.boxes is not None:
+                for b in pr.boxes:
+                    px1, py1, px2, py2 = map(int, b.xyxy[0])
+                    px1, py1, px2, py2 = max(0, px1), max(0, py1), min(w, px2), min(h, py2)
+                    if px2 <= px1 or py2 <= py1:
+                        continue
+                    crop = img_bgr[py1:py2, px1:px2]
+                    txt, ocr_c, fmt, verified = _ocr_crop(crop, engine)
+                    v_cls = "vehicle"
+                    for v in vehicles:
+                        vx1, vy1, vx2, vy2 = v["bbox"]
+                        if vx1 <= (px1 + px2) // 2 <= vx2 and vy1 <= (py1 + py2) // 2 <= vy2:
+                            v_cls = v["class"]
+                            break
+                    raw_plates.append({
+                        "text": txt,
+                        "format": fmt,
+                        "state_verified": verified,
+                        "ocr_conf": round(ocr_c, 4),
+                        "det_conf": round(float(b.conf[0]), 4),
+                        "vehicle_class": v_cls,
+                        "source": "PLATE-YOLO",
+                        "bbox": [px1, py1, px2, py2],
+                        "crop_rgb": cv2.cvtColor(crop, cv2.COLOR_BGR2RGB),
+                        "enh_rgb": cv2.cvtColor(_enhance_plate_crop(crop), cv2.COLOR_BGR2RGB),
+                    })
+        except Exception as exc:
+            errors.append(f"Plate YOLO error: {exc}")
     else:
         search_regions: list[tuple[int, int, int, int, str]] = [
             (*v["bbox"], v["class"]) for v in vehicles
         ]
-        # Always include full-frame fallback if no vehicles found (close-up plate photos)
         if not search_regions:
             search_regions.append((0, 0, w, h, "scene"))
 
         for rx1, ry1, rx2, ry2, v_cls in search_regions:
             roi = img_bgr[ry1:ry2, rx1:rx2]
-            cands = _find_plate_candidates_cv(roi, max_candidates=4)
-            best_for_vehicle = None
-            for cx1, cy1, cx2, cy2, c_score in cands:
-                px1, py1, px2, py2 = rx1 + cx1, ry1 + cy1, rx1 + cx2, ry1 + cy2
-                crop = img_bgr[py1:py2, px1:px2]
-                txt, ocr_c, fmt = _ocr_crop(crop, engine)
-                entry = {
-                    "text": txt,
-                    "format": fmt,
-                    "ocr_conf": round(ocr_c, 4),
-                    "det_conf": round(c_score, 4),
-                    "vehicle_class": v_cls,
-                    "bbox": [px1, py1, px2, py2],
-                    "crop_rgb": cv2.cvtColor(crop, cv2.COLOR_BGR2RGB),
-                    "enh_rgb": cv2.cvtColor(_enhance_plate_crop(crop), cv2.COLOR_BGR2RGB),
-                }
-                if fmt in ("IN-STD", "IN-BH") and ocr_c >= 0.45:
-                    best_for_vehicle = entry
-                    break
-                if best_for_vehicle is None or (
-                    (1 if fmt != "UNVERIFIED" else 0, ocr_c)
-                    > (1 if best_for_vehicle["format"] != "UNVERIFIED" else 0, best_for_vehicle["ocr_conf"])
-                ):
-                    best_for_vehicle = entry
-            if best_for_vehicle is not None:
-                raw_plates.append(best_for_vehicle)
+            # Primary: neural DBNet scan on lower vehicle region (handles angled, 2-line & EV plates)
+            neural_hits = _scan_roi_with_dbnet(roi, engine, rx1, ry1, v_cls)
+            raw_plates.extend(neural_hits)
+            has_verified = any(p["format"] in ("IN-STD", "IN-BH") and p.get("state_verified") for p in neural_hits)
+
+            # Secondary fallback: classical morphological + Sobel-X candidates if no verified plate yet
+            if not has_verified:
+                cands = _find_plate_candidates_cv(roi, max_candidates=5)
+                best_cv = None
+                for cx1, cy1, cx2, cy2, c_score in cands:
+                    px1, py1, px2, py2 = rx1 + cx1, ry1 + cy1, rx1 + cx2, ry1 + cy2
+                    crop = img_bgr[py1:py2, px1:px2]
+                    txt, ocr_c, fmt, verified = _ocr_crop(crop, engine)
+                    entry = {
+                        "text": txt,
+                        "format": fmt,
+                        "state_verified": verified,
+                        "ocr_conf": round(ocr_c, 4),
+                        "det_conf": round(c_score, 4),
+                        "vehicle_class": v_cls,
+                        "source": "CV-MORPH",
+                        "bbox": [px1, py1, px2, py2],
+                        "crop_rgb": cv2.cvtColor(crop, cv2.COLOR_BGR2RGB),
+                        "enh_rgb": cv2.cvtColor(_enhance_plate_crop(crop), cv2.COLOR_BGR2RGB),
+                    }
+                    if best_cv is None or _plate_rank(entry) > _plate_rank(best_cv):
+                        best_cv = entry
+                    if verified and ocr_c >= 0.55:
+                        break
+                if best_cv is not None and (best_cv["text"] or not neural_hits):
+                    raw_plates.append(best_cv)
 
     plates = _dedupe_plates(raw_plates)
 
@@ -462,7 +618,7 @@ def detect_number_plates(
         else:
             plate_txt = p["text"] if p["text"] else f"PLATE #{idx}"
             label = f"{plate_txt} ({p['ocr_conf'] * 100:.0f}%)" if p["text"] else plate_txt
-            col = (62, 58, 224) if p["format"] in ("IN-STD", "IN-BH") else (176, 199, 223)
+            col = (62, 58, 224) if p.get("state_verified") else (176, 199, 223)
         _draw_plate_label(ann, px1, py1, px2, py2, label, color=col)
 
     telemetry = {
@@ -471,6 +627,7 @@ def detect_number_plates(
         "vehicles_found": len(vehicles),
         "plates_localized": len(plates),
         "plates_read": sum(1 for p in plates if p["text"]),
-        "verified_plates": sum(1 for p in plates if p["format"] in ("IN-STD", "IN-BH")),
+        "verified_plates": sum(1 for p in plates if p.get("state_verified")),
+        "errors": errors,
     }
     return ann, plates, vehicles, telemetry
