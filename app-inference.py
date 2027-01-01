@@ -16,7 +16,18 @@ import torch
 from PIL import Image
 from ultralytics import YOLO
 
+from anpr import (
+    compute_sha256,
+    detect_number_plates,
+    has_ocr,
+    utc_timestamp,
+)
+
 _HAS_RFDETR = importlib.util.find_spec("rfdetr") is not None
+_DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+_USE_HALF = _DEVICE == "cuda"
+if _DEVICE == "cpu":
+    torch.set_num_threads(max(1, os.cpu_count() or 1))
 
 torch.classes.__path__ = []
 
@@ -591,6 +602,13 @@ COCO_CLASSES = [
     "hair drier","toothbrush",
 ]
 
+CLASS_PRESETS = {
+    "ALL CLASSES (80)": None,
+    "TRAFFIC & VEHICLES": [0, 1, 2, 3, 5, 7, 9, 11],  # person, bicycle, car, motorcycle, bus, truck, traffic light, stop sign
+    "VEHICLES ONLY": [1, 2, 3, 5, 7],
+    "PEDESTRIANS & RIDERS": [0, 1, 3],
+}
+
 MODEL_CATALOG = {
     "YOLO26-M · Balanced": "yolo26m",
     "YOLO26-L · Accurate": "yolo26l",
@@ -670,14 +688,27 @@ def wbf(boxes_list, scores_list, labels_list, iou_thr=0.55):
     return np.array(fb), np.array(fs), np.array(fl, dtype=int)
 
 
-def _single(model, img, conf, iou, max_det, sz=640):
-    r = model(img, conf=conf, iou=iou, max_det=max_det, imgsz=sz, verbose=False)[0]
+def _single(model, img, conf, iou, max_det, sz=640, classes=None, augment=False):
+    with torch.inference_mode():
+        r = model(
+            img,
+            conf=conf,
+            iou=iou,
+            max_det=max_det,
+            imgsz=sz,
+            classes=classes,
+            augment=augment,
+            half=_USE_HALF,
+            device=_DEVICE,
+            verbose=False,
+        )[0]
     if r.boxes is None or len(r.boxes) == 0:
-        return np.empty((0, 4)), np.empty(0), np.empty(0, dtype=int)
+        return np.empty((0, 4)), np.empty(0), np.empty(0, dtype=int), getattr(r, "speed", {})
     return (
         r.boxes.xyxy.cpu().numpy(),
         r.boxes.conf.cpu().numpy(),
         r.boxes.cls.cpu().numpy().astype(int),
+        getattr(r, "speed", {}),
     )
 
 
@@ -789,6 +820,11 @@ def run_inference(
     max_det=200,
     use_multiscale=True,
     class_thresholds: dict[str, float] | None = None,
+    imgsz: int = 640,
+    retina_masks: bool = True,
+    use_tta: bool = False,
+    classes: list[int] | None = None,
+    mask_alpha: float = 0.42,
 ):
     if img_bgr.ndim == 2:
         img_bgr = cv2.cvtColor(img_bgr, cv2.COLOR_GRAY2BGR)
@@ -807,7 +843,21 @@ def run_inference(
     dets, labels = [], []
 
     if segmentation:
-        r = model(img_bgr, conf=eff_conf, iou=iou, max_det=max_det, imgsz=1280 if use_multiscale else 640, verbose=False)[0]
+        seg_sz = max(imgsz, 960) if use_multiscale else imgsz
+        with torch.inference_mode():
+            r = model(
+                img_bgr,
+                conf=eff_conf,
+                iou=iou,
+                max_det=max_det,
+                imgsz=seg_sz,
+                classes=classes,
+                retina_masks=retina_masks,
+                augment=use_tta,
+                half=_USE_HALF,
+                device=_DEVICE,
+                verbose=False,
+            )[0]
         if r.boxes is None or len(r.boxes) == 0:
             return ann, {}, []
         kept = []
@@ -825,12 +875,15 @@ def run_inference(
                 if orig_i >= len(r.masks.data):
                     continue
                 col = _color(out_i)
-                m = cv2.resize(r.masks.data[orig_i].cpu().numpy(), (w, h), interpolation=cv2.INTER_LINEAR) > 0.35
+                m_raw = r.masks.data[orig_i].cpu().numpy()
+                if m_raw.shape[:2] != (h, w):
+                    m_raw = cv2.resize(m_raw, (w, h), interpolation=cv2.INTER_LINEAR)
+                m = m_raw > 0.45
                 overlay[m] = col
                 mask_any |= m
                 cnts, _ = cv2.findContours(m.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
                 cv2.drawContours(ann, cnts, -1, col, 2, cv2.LINE_AA)
-            blended = cv2.addWeighted(ann, 0.60, overlay, 0.40, 0)
+            blended = cv2.addWeighted(ann, 1.0 - mask_alpha, overlay, mask_alpha, 0)
             ann[mask_any] = blended[mask_any]
         for out_i, (_, box, cf, lbl) in enumerate(kept):
             x1, y1, x2, y2 = map(int, box.xyxy[0])
@@ -839,11 +892,12 @@ def run_inference(
             dets.append({"label": lbl, "confidence": cf, "bbox": (x1, y1, x2, y2), "instance": out_i + 1})
     else:
         if use_multiscale:
-            b1, s1, l1 = _single(model, img_bgr, eff_conf, iou, max_det, 640)
-            b2, s2, l2 = _single(model, img_bgr, eff_conf, iou, max_det, 1280)
+            hi_sz = max(imgsz, 1280)
+            b1, s1, l1, _ = _single(model, img_bgr, eff_conf, iou, max_det, imgsz, classes=classes, augment=use_tta)
+            b2, s2, l2, _ = _single(model, img_bgr, eff_conf, iou, max_det, hi_sz, classes=classes, augment=False)
             fb, fs, fl = wbf([b1, b2], [s1, s2], [l1, l2])
         else:
-            fb, fs, fl = _single(model, img_bgr, eff_conf, iou, max_det, 640)
+            fb, fs, fl, _ = _single(model, img_bgr, eff_conf, iou, max_det, imgsz, classes=classes, augment=use_tta)
         for box, score, cls_id in zip(fb, fs, fl):
             lbl = _label(int(cls_id))
             if float(score) < class_thr.get(lbl.lower(), conf):
@@ -882,7 +936,7 @@ def render_sidebar():
     with st.sidebar:
         st.markdown(
             '<div class="sb-brand"><div class="sb-brand-name">VISION</div>'
-            '<div class="sb-brand-tag">YOLO26 · YOLOV11 · DET &amp; SEG</div></div>',
+            '<div class="sb-brand-tag">TRAFFIC · ANPR · DET &amp; SEG</div></div>',
             unsafe_allow_html=True,
         )
         st.markdown('<div class="sb-sec">MODEL</div>', unsafe_allow_html=True)
@@ -890,8 +944,16 @@ def render_sidebar():
         base = MODEL_CATALOG[model_label]
         is_rfdetr = base.startswith("rfdetr-")
         seg_on = True if is_rfdetr else st.checkbox("SEGMENTATION MASKS", value=False)
-        multi_on = False if is_rfdetr else st.checkbox("MULTI-SCALE (640 + 1280)", value=False)
+        multi_on = False if is_rfdetr else st.checkbox("MULTI-SCALE (WBF)", value=False)
+        retina_on = False if is_rfdetr else st.checkbox("RETINA MASKS (FULL-RES)", value=True, disabled=not seg_on)
+        tta_on = False if is_rfdetr else st.checkbox("TTA (LOW-LIGHT / HARD)", value=False)
         active_file = base if is_rfdetr else (f"{base}-seg.pt" if seg_on else f"{base}.pt")
+
+        st.markdown('<div class="sb-sec">SPEED &amp; PRECISION</div>', unsafe_allow_html=True)
+        imgsz = st.select_slider("RESOLUTION (IMGSZ)", options=[320, 480, 640, 960, 1280], value=640)
+        preset_name = st.selectbox("CLASS PRESET", list(CLASS_PRESETS), index=0)
+        classes_filter = CLASS_PRESETS[preset_name]
+
         st.markdown('<div class="sb-sec">CONTROLS</div>', unsafe_allow_html=True)
         conf = st.slider("CONFIDENCE", 0.10, 0.90, 0.35, 0.05)
         iou = st.slider("IOU THRESHOLD", 0.10, 0.90, 0.50, 0.05)
@@ -900,9 +962,23 @@ def render_sidebar():
             st.caption("Override confidence per class (JSON or `class: 0.55` lines). Generated by `evaluate.py`.")
             raw_thr = st.text_area("Overrides", value="", height=76, placeholder="person: 0.55\ncar: 0.45", label_visibility="collapsed")
         class_thr = _parse_class_thresholds(raw_thr)
-        note = "* RF-DETR-SEG · LOCAL/GPU" if is_rfdetr else "* YOLO26/11 · CLAHE · WBF"
-        st.markdown(f'<div class="sb-foot">{note}<br>* 80 COCO · 1-MODEL CACHE</div>', unsafe_allow_html=True)
-    return seg_on, conf, iou, maxd, active_file, multi_on, base, class_thr
+        note = "* RF-DETR-SEG · LOCAL/GPU" if is_rfdetr else f"* {_DEVICE.upper()}{' · FP16' if _USE_HALF else ''} · CLAHE · WBF"
+        st.markdown(f'<div class="sb-foot">{note}<br>* LOCAL-ONLY · ZERO RETENTION<br>* 80 COCO · 1-MODEL CACHE</div>', unsafe_allow_html=True)
+    return {
+        "seg": seg_on,
+        "conf": conf,
+        "iou": iou,
+        "maxd": maxd,
+        "active_file": active_file,
+        "multi_on": multi_on,
+        "base": base,
+        "class_thr": class_thr,
+        "imgsz": imgsz,
+        "retina_masks": retina_on,
+        "use_tta": tta_on,
+        "classes": classes_filter,
+        "preset_name": preset_name,
+    }
 
 
 def render_results(dets, counts, ms):
@@ -989,7 +1065,7 @@ def render_exports(file_name: str, ann_rgb: np.ndarray, dets: list, counts: dict
         st.download_button("EXPORT CSV", csv_buf.getvalue(), file_name=f"{stem}_detections.csv", mime="text/csv", use_container_width=True)
 
 
-def tab_image(model, seg, conf, iou, maxd, multi_on, class_thr=None):
+def tab_image(model, cfg):
     up = st.file_uploader("IMAGE · JPG, PNG, JPEG, WEBP", type=["jpg", "png", "jpeg", "webp"], key="img_up")
     if up is None:
         return
@@ -1000,14 +1076,27 @@ def tab_image(model, seg, conf, iou, maxd, multi_on, class_thr=None):
 
     with st.status("RUNNING INFERENCE…", expanded=False) as status:
         t0 = time.perf_counter()
-        ann, counts, dets = run_inference(bgr, model, conf, iou, seg, maxd, multi_on, class_thr)
+        ann, counts, dets = run_inference(
+            bgr,
+            model,
+            conf=cfg["conf"],
+            iou=cfg["iou"],
+            segmentation=cfg["seg"],
+            max_det=cfg["maxd"],
+            use_multiscale=cfg["multi_on"],
+            class_thresholds=cfg["class_thr"],
+            imgsz=cfg["imgsz"],
+            retina_masks=cfg["retina_masks"],
+            use_tta=cfg["use_tta"],
+            classes=cfg["classes"],
+        )
         ms = (time.perf_counter() - t0) * 1000
         status.update(label=f"DONE · {len(dets)} DETECTIONS · {ms / 1000:.2f}S", state="complete")
 
     ann_rgb = cv2.cvtColor(ann, cv2.COLOR_BGR2RGB)
     view = st.radio("VIEW", ["ANNOTATED", "SIDE BY SIDE"], horizontal=True, label_visibility="collapsed", key="img_view")
     if view == "ANNOTATED":
-        st.markdown(f'<div class="plate-bar"><span class="plate-name">ANNOTATED</span><span class="plate-spec">{w} × {h} PX</span></div>', unsafe_allow_html=True)
+        st.markdown(f'<div class="plate-bar"><span class="plate-name">ANNOTATED</span><span class="plate-spec">{w} × {h} PX · IMGSZ {cfg["imgsz"]}</span></div>', unsafe_allow_html=True)
         st.image(ann_rgb, use_container_width=True)
     else:
         col1, col2 = st.columns(2, gap="medium")
@@ -1022,7 +1111,169 @@ def tab_image(model, seg, conf, iou, maxd, multi_on, class_thr=None):
     render_exports(up.name, ann_rgb, dets, counts, ms)
 
 
-def tab_video(model, seg, conf, iou, maxd, multi_on, class_thr=None):
+def tab_anpr(model, cfg):
+    """Confidential Traffic Enforcement — Automatic Number Plate Recognition (ANPR)."""
+    ocr_ready = has_ocr()
+    st.markdown(
+        '<div class="panel" style="margin-top:0;margin-bottom:16px;padding:16px 20px">'
+        '<div class="panel-head" style="margin-bottom:6px;padding-bottom:8px">'
+        '<span class="panel-title">TRAFFIC ENFORCEMENT · ANPR ENGINE</span>'
+        f'<span class="panel-meta">{"OCR READY · ONNXRUNTIME" if ocr_ready else "OCR PACKAGE MISSING"}</span>'
+        '</div>'
+        '<div style="font:400 12px/1.5 -apple-system,Arial,sans-serif;color:#9A8C84">'
+        'CONFIDENTIAL MODE: 100% local in-memory inference · zero external API calls · SHA-256 tamper-evident audit digest · optional plate redaction.'
+        '</div></div>',
+        unsafe_allow_html=True,
+    )
+
+    c_opt1, c_opt2, c_opt3 = st.columns([1.2, 1.2, 2.2], gap="medium")
+    with c_opt1:
+        redact_on = st.checkbox("REDACT PLATES", value=False, key="anpr_redact")
+    with c_opt2:
+        redact_mode = st.selectbox("REDACTION STYLE", ["blur", "solid"], index=0, disabled=not redact_on, key="anpr_rmode")
+    with c_opt3:
+        plate_weights = st.text_input(
+            "CUSTOM PLATE MODEL (.PT / .ONNX, OPTIONAL)",
+            value=os.getenv("PLATE_MODEL_PATH", ""),
+            placeholder="/path/to/license_plate_best.pt",
+            key="anpr_weights",
+        )
+
+    up = st.file_uploader("TRAFFIC IMAGE · JPG, PNG, JPEG, WEBP", type=["jpg", "png", "jpeg", "webp"], key="anpr_up")
+    if up is None:
+        return
+
+    raw_bytes = up.getvalue()
+    sha256_hash = compute_sha256(raw_bytes)
+    ts_utc = utc_timestamp()
+    pil = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+    w, h = pil.size
+    bgr = cv2.cvtColor(np.array(pil), cv2.COLOR_RGB2BGR)
+
+    with st.status("SCANNING VEHICLES & NUMBER PLATES…", expanded=False) as status:
+        t0 = time.perf_counter()
+        ann, plates, vehicles, telem = detect_number_plates(
+            bgr,
+            vehicle_model=model,
+            conf=min(cfg["conf"], 0.35),
+            iou=cfg["iou"],
+            imgsz=max(cfg["imgsz"], 640),
+            redact=redact_on,
+            redact_mode=redact_mode,
+            plate_weights_path=plate_weights or None,
+            use_tta=cfg["use_tta"],
+        )
+        ms = (time.perf_counter() - t0) * 1000
+        status.update(label=f"DONE · {telem['vehicles_found']} VEHICLES · {telem['plates_read']} PLATES READ · {ms / 1000:.2f}S", state="complete")
+
+    ann_rgb = cv2.cvtColor(ann, cv2.COLOR_BGR2RGB)
+    st.markdown(
+        f'<div class="plate-bar"><span class="plate-name">ANPR EVIDENCE FRAME</span>'
+        f'<span class="plate-spec">{w} × {h} PX · {telem["detector"]} · SHA-256 {sha256_hash[:12]}…</span></div>',
+        unsafe_allow_html=True,
+    )
+    st.image(ann_rgb, use_container_width=True)
+
+    time_str = f"{ms / 1000:.2f}S" if ms >= 1000 else f"{ms:.0f}MS"
+    st.markdown(
+        f'<div class="kpi-strip">'
+        f'<div class="kpi-cell"><div class="kpi-label">VEHICLES</div><div class="kpi-val">{telem["vehicles_found"]}</div></div>'
+        f'<div class="kpi-cell"><div class="kpi-label">PLATES FOUND</div><div class="kpi-val red">{telem["plates_localized"]}</div></div>'
+        f'<div class="kpi-cell"><div class="kpi-label">PLATES READ</div><div class="kpi-val sage">{telem["plates_read"]}</div></div>'
+        f'<div class="kpi-cell"><div class="kpi-label">VERIFIED FMT</div><div class="kpi-val sage">{telem["verified_plates"]}</div></div>'
+        f'<div class="kpi-cell"><div class="kpi-label">LATENCY</div><div class="kpi-val sand">{time_str}</div></div>'
+        f'</div>',
+        unsafe_allow_html=True,
+    )
+
+    if not plates:
+        st.warning("NO NUMBER PLATES LOCALIZED. TRY A HIGHER RESOLUTION (960 / 1280), A CLOSER TRAFFIC SHOT, OR PLUG IN A DEDICATED PLATE `.PT` MODEL.")
+        return
+
+    if not telem["ocr_available"]:
+        st.info("Plate regions were localized, but `rapidocr-onnxruntime` is not installed in this environment so OCR text decoding was skipped.")
+
+    st.markdown('<div class="export-label">EXTRACTED PLATE CROPS &amp; DECODING</div>', unsafe_allow_html=True)
+    for idx, p in enumerate(plates, start=1):
+        c1, c2, c3 = st.columns([1.2, 1.2, 2.6], gap="medium")
+        with c1:
+            st.image(p["crop_rgb"], caption=f"RAW #{idx}", use_container_width=True)
+        with c2:
+            st.image(p["enh_rgb"], caption=f"ENHANCED #{idx}", use_container_width=True)
+        with c3:
+            display_txt = "REDACTED" if redact_on else (p["text"] or "UNREADABLE")
+            badge_col = "var(--sage)" if p["format"] in ("IN-STD", "IN-BH") else "var(--sand)"
+            pct = p["ocr_conf"] * 100
+            st.markdown(
+                f'<div class="panel" style="margin-top:0;padding:16px">'
+                f'<div class="panel-head"><span class="panel-title">{display_txt}</span>'
+                f'<span class="panel-meta" style="color:{badge_col}">{p["format"]} · {p["vehicle_class"].upper()}</span></div>'
+                f'<div class="live-row"><span>OCR CONFIDENCE</span><span>{pct:.1f}%</span></div>'
+                f'<div class="live-row"><span>LOCALIZATION</span><span>{p["det_conf"] * 100:.1f}%</span></div>'
+                f'<div class="live-row"><span>BOUNDING BOX</span><span>{p["bbox"]}</span></div>'
+                f'</div>',
+                unsafe_allow_html=True,
+            )
+
+    # Tamper-evident Audit Exports
+    stem = os.path.splitext(up.name)[0]
+    png_buf = io.BytesIO()
+    Image.fromarray(ann_rgb).save(png_buf, format="PNG")
+    audit_records = [
+        {
+            "timestamp_utc": ts_utc,
+            "evidence_sha256": sha256_hash,
+            "plate_text": "REDACTED" if redact_on else p["text"],
+            "format": p["format"],
+            "ocr_confidence": p["ocr_conf"],
+            "detector_confidence": p["det_conf"],
+            "vehicle_class": p["vehicle_class"],
+            "bbox": p["bbox"],
+        }
+        for p in plates
+    ]
+    audit_json = json.dumps(
+        {
+            "classification": "CONFIDENTIAL-TRAFFIC-AUDIT",
+            "timestamp_utc": ts_utc,
+            "image": up.name,
+            "evidence_sha256": sha256_hash,
+            "detector": telem["detector"],
+            "redacted": redact_on,
+            "latency_ms": round(ms, 1),
+            "vehicles_count": len(vehicles),
+            "plates": audit_records,
+        },
+        indent=2,
+    )
+    csv_buf = io.StringIO()
+    cw = csv.writer(csv_buf)
+    cw.writerow(["timestamp_utc", "evidence_sha256", "plate_text", "format", "ocr_confidence", "detector_confidence", "vehicle_class", "x1", "y1", "x2", "y2"])
+    for rec in audit_records:
+        cw.writerow([
+            rec["timestamp_utc"],
+            rec["evidence_sha256"],
+            rec["plate_text"],
+            rec["format"],
+            rec["ocr_confidence"],
+            rec["detector_confidence"],
+            rec["vehicle_class"],
+            *rec["bbox"],
+        ])
+
+    st.markdown('<div class="export-label">CONFIDENTIAL AUDIT EXPORTS</div>', unsafe_allow_html=True)
+    e1, e2, e3 = st.columns(3, gap="medium")
+    with e1:
+        st.markdown('<div class="cta-primary">', unsafe_allow_html=True)
+        st.download_button("DOWNLOAD ANPR PNG", png_buf.getvalue(), file_name=f"{stem}_anpr.png", mime="image/png", use_container_width=True)
+        st.markdown("</div>", unsafe_allow_html=True)
+    with e2:
+        st.download_button("EXPORT AUDIT JSON", audit_json, file_name=f"{stem}_anpr_audit.json", mime="application/json", use_container_width=True)
+    with e3:
+        st.download_button("EXPORT AUDIT CSV", csv_buf.getvalue(), file_name=f"{stem}_anpr_audit.csv", mime="text/csv", use_container_width=True)
+
+
+def tab_video(model, cfg):
     up = st.file_uploader("VIDEO · MP4, AVI, MOV", type=["mp4", "avi", "mov"], key="vid_up")
     if up is None:
         return
@@ -1058,7 +1309,20 @@ def tab_video(model, seg, conf, iou, maxd, multi_on, class_thr=None):
             if fidx % skip != 0:
                 continue
             tf0 = time.perf_counter()
-            ann, cnts, _ = run_inference(frame, model, conf, iou, seg, maxd, multi_on, class_thr)
+            ann, cnts, _ = run_inference(
+                frame,
+                model,
+                conf=cfg["conf"],
+                iou=cfg["iou"],
+                segmentation=cfg["seg"],
+                max_det=cfg["maxd"],
+                use_multiscale=cfg["multi_on"],
+                class_thresholds=cfg["class_thr"],
+                imgsz=cfg["imgsz"],
+                retina_masks=cfg["retina_masks"],
+                use_tta=cfg["use_tta"],
+                classes=cfg["classes"],
+            )
             f_ms = (time.perf_counter() - tf0) * 1000
             processed += 1
             fps = processed / max(time.perf_counter() - t_start, 1e-6)
@@ -1367,29 +1631,41 @@ def tab_webcam(model, seg, conf, iou, maxd, multi_on, class_thr=None):
 
 
 def main():
-    seg, conf, iou, maxd, active_file, multi_on, base, class_thr = render_sidebar()
+    cfg = render_sidebar()
 
     st.markdown(
         f'<div class="masthead">'
-        f'<div class="masthead-top"><span class="wordmark">VISION</span></div>'
-        f'<h1>OBJECT DETECTION &amp; <span class="hl">SEGMENTATION</span></h1>'
+        f'<div class="masthead-top"><span class="wordmark">VISION</span>'
+        f'<span class="kicker"><b>●</b> CONFIDENTIAL · LOCAL-ONLY · ZERO RETENTION</span></div>'
+        f'<h1>TRAFFIC VISION &amp; <span class="hl">ANPR</span></h1>'
         f'<div class="masthead-meta">'
-        f'<span class="meta">MODEL<b>{base.upper()}</b></span>'
-        f'<span class="meta">MODE<b class="ok">{"SEGMENTATION" if seg else "DETECTION"}</b></span>'
-        f'<span class="meta">PASS<b>{"WBF 640+1280" if multi_on else "END-TO-END"}</b></span>'
-        f'<span class="meta">CLASSES<b>80 COCO</b></span>'
+        f'<span class="meta">MODEL<b>{cfg["base"].upper()}</b></span>'
+        f'<span class="meta">MODE<b class="ok">{"SEGMENTATION" if cfg["seg"] else "DETECTION"}</b></span>'
+        f'<span class="meta">IMGSZ<b>{cfg["imgsz"]}</b></span>'
+        f'<span class="meta">PASS<b>{"WBF MULTI-SCALE" if cfg["multi_on"] else "END-TO-END"}</b></span>'
+        f'<span class="meta">DEVICE<b class="ok">{_DEVICE.upper()}{" FP16" if _USE_HALF else ""}</b></span>'
         f'</div></div>',
         unsafe_allow_html=True,
     )
 
-    model = load_model(active_file)
-    t_img, t_vid, t_cam = st.tabs(["IMAGE", "VIDEO", "CAMERA"])
+    model = load_model(cfg["active_file"])
+    t_img, t_anpr, t_vid, t_cam = st.tabs(["IMAGE", "NUMBER PLATES", "VIDEO", "CAMERA"])
     with t_img:
-        tab_image(model, seg, conf, iou, maxd, multi_on, class_thr)
+        tab_image(model, cfg)
+    with t_anpr:
+        tab_anpr(model, cfg)
     with t_vid:
-        tab_video(model, seg, conf, iou, maxd, multi_on, class_thr)
+        tab_video(model, cfg)
     with t_cam:
-        tab_webcam(model, seg, conf, iou, maxd, multi_on, class_thr)
+        tab_webcam(
+            model,
+            cfg["seg"],
+            cfg["conf"],
+            cfg["iou"],
+            cfg["maxd"],
+            cfg["multi_on"],
+            cfg["class_thr"],
+        )
 
 
 if __name__ == "__main__":

@@ -9,10 +9,11 @@ torchvision>=0.17.0
 # Optional high-accuracy Transformer segmentation (needs ~4-8 GB RAM; install locally/GPU only):
 # pip install rfdetr supervision
 
-# Computer Vision
+# Computer Vision & ANPR OCR
 opencv-python-headless>=4.9.0  # headless for server/cloud deployments
 Pillow>=10.3.0
 numpy>=1.26.0
+rapidocr-onnxruntime>=1.3.0    # fast local ONNXRuntime OCR for license plates (no cloud calls)
 
 # Web App
 streamlit>=1.35.0
