@@ -129,10 +129,11 @@ def normalize_plate(raw: str) -> tuple[str, str, bool]:
     if not cleaned:
         return "", "UNVERIFIED", False
 
-    # 1) Bharat (BH) series exact check
+    # 1) Bharat (BH) series exact check (launched 2021 -> 21..current year)
+    max_bh_yy = datetime.now(timezone.utc).year % 100
     if _RE_IN_BH.match(cleaned):
         yy = int(cleaned[:2])
-        return cleaned, "IN-BH", (20 <= yy <= 40)
+        return cleaned, "IN-BH", (21 <= yy <= max_bh_yy)
 
     # 2) Strict Indian standard exact check (2-digit RTO + 1-3 letters + 4 digits)
     if _RE_IN_STD_STRICT.match(cleaned):
@@ -148,7 +149,7 @@ def normalize_plate(raw: str) -> tuple[str, str, bool]:
             bh_cand = f"{yy}BH{mid}{end}"
             if _RE_IN_BH.match(bh_cand):
                 yy_i = int(bh_cand[:2])
-                return bh_cand, "IN-BH", (20 <= yy_i <= 40)
+                return bh_cand, "IN-BH", (21 <= yy_i <= max_bh_yy)
 
         # Standard Indian repair: AA DD (A{1,3}) DDDD
         state = _coerce(cleaned[:2], "alpha")

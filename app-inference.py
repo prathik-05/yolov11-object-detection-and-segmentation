@@ -664,46 +664,47 @@ def _iou(b1, b2) -> float:
     return inter / (a1 + a2 - inter + 1e-6)
 
 
-def wbf(boxes_list, scores_list, labels_list, iou_thr=0.55):
-    """Weighted Boxes Fusion (Solovyev et al., 2021).
+def wbf(boxes_list, scores_list, labels_list, iou_thr=0.55, score_mode="max"):
+    """Weighted-coordinate box fusion across multiple inference scales.
 
-    Rewards multi-scale agreement: fused confidence = sum(scores) / n_models
-    (capped at 1.0) rather than mean(scores), which wrongly penalizes weak confirmations.
+    score_mode:
+      - "max" (default): uses max(cs) so a weak second-scale confirmation never lowers a
+        strong detection's confidence, and single-scale detections keep their original score.
+      - "wbf": standard Solovyev et al. sum(cs) / n_models (penalizes single-scale detections;
+        compare both on labeled data before switching).
     """
     n_models = max(1, len(boxes_list))
-    all_b, all_s, all_l, all_m = [], [], [], []
-    for m_idx, (bx, sc, lb) in enumerate(zip(boxes_list, scores_list, labels_list)):
+    all_b, all_s, all_l = [], [], []
+    for bx, sc, lb in zip(boxes_list, scores_list, labels_list):
         for b, s, l in zip(bx, sc, lb):
             if s > 0.0001:
                 all_b.append(b)
                 all_s.append(s)
                 all_l.append(l)
-                all_m.append(m_idx)
     if not all_b:
         return np.empty((0, 4)), np.empty(0), np.empty(0, dtype=int)
     all_b = np.array(all_b, float)
     all_s = np.array(all_s, float)
     all_l = np.array(all_l, int)
-    all_m = np.array(all_m, int)
     order = np.argsort(-all_s)
     used = np.zeros(len(all_b), bool)
     fb, fs, fl = [], [], []
     for i in order:
         if used[i]:
             continue
-        cb, cs, cm = [all_b[i]], [all_s[i]], {int(all_m[i])}
+        cb, cs = [all_b[i]], [all_s[i]]
         used[i] = True
         for j in order:
             if not used[j] and all_l[j] == all_l[i] and _iou(all_b[i], all_b[j]) >= iou_thr:
                 cb.append(all_b[j])
                 cs.append(all_s[j])
-                cm.add(int(all_m[j]))
                 used[j] = True
         w = np.array(cs)
         fb.append(np.average(cb, axis=0, weights=w / w.sum()))
-        # Per-model best score averaged across n_models (true WBF formula)
-        model_best = max(cs) if len(cm) == 1 else sum(cs) / float(n_models)
-        fs.append(float(min(1.0, max(model_best, max(cs) * 0.85))))
+        if score_mode == "wbf":
+            fs.append(float(min(1.0, sum(cs) / float(n_models))))
+        else:
+            fs.append(float(max(cs)))
         fl.append(all_l[i])
     return np.array(fb), np.array(fs), np.array(fl, dtype=int)
 
