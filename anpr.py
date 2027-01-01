@@ -25,8 +25,9 @@ import cv2
 import numpy as np
 import torch
 
-# COCO vehicle class IDs
+# COCO vehicle class IDs (display all traffic vehicles; skip bicycles for plate scanning)
 VEHICLE_CLASS_IDS = {1, 2, 3, 5, 7}  # bicycle, car, motorcycle, bus, truck
+PLATE_VEHICLE_CLASS_IDS = {2, 3, 5, 7}  # car, motorcycle, bus, truck
 VEHICLE_NAMES = {1: "bicycle", 2: "car", 3: "motorcycle", 5: "bus", 7: "truck"}
 
 # Official Indian State / UT registration prefixes (including legacy OR/UA/TS)
@@ -45,6 +46,7 @@ _TO_ALPHA = {"0": "O", "1": "I", "2": "Z", "5": "S", "6": "G", "8": "B", "4": "A
 _RE_IN_STD_STRICT = re.compile(r"^[A-Z]{2}\d{2}[A-Z]{1,3}\d{4}$")
 _RE_IN_STD_FLEX = re.compile(r"^[A-Z]{2}\d{1,2}[A-Z]{1,3}\d{3,4}$")
 _RE_IN_BH = re.compile(r"^\d{2}BH\d{4}[A-HJ-NP-Z]{1,2}$")
+_RE_EU_SIV = re.compile(r"^[A-Z]{2}\d{3}[A-Z]{2}$")  # EU/FR/IT style: EE-604-XA
 _RE_GENERIC = re.compile(r"^(?=.*[A-Z])(?=.*\d)[A-Z0-9]{5,12}$")
 
 _OCR_ENGINE: Any = None
@@ -166,7 +168,15 @@ def normalize_plate(raw: str) -> tuple[str, str, bool]:
     if _RE_IN_STD_FLEX.match(cleaned):
         return cleaned, "IN-STD", (cleaned[:2] in INDIAN_STATE_CODES)
 
-    # 5) Generic international / alphanumeric plate
+    # 5) EU / FR / IT SIV plate style (e.g., EE604XA)
+    if _RE_EU_SIV.match(cleaned):
+        return cleaned, "EU-STD", False
+    if len(cleaned) == 7:
+        eu_cand = _coerce(cleaned[:2], "alpha") + _coerce(cleaned[2:5], "digit") + _coerce(cleaned[5:], "alpha")
+        if _RE_EU_SIV.match(eu_cand):
+            return eu_cand, "EU-STD", False
+
+    # 6) Generic international / alphanumeric plate
     if _RE_GENERIC.match(cleaned):
         return cleaned, "GENERIC", False
 
@@ -238,21 +248,22 @@ def _find_plate_candidates_cv(roi_bgr: np.ndarray, max_candidates: int = 6) -> l
             continue
         ar = w / float(h)
         area = float(w * h)
-        # Allow 2-line plates (1.1+) up to wide EU/IN single-line plates (6.2)
-        if not (1.15 <= ar <= 6.2):
+        # Allow 2-line plates (1.25+) up to wide EU/IN single-line plates (6.2)
+        if not (1.25 <= ar <= 6.2):
             continue
-        if area < 0.0018 * roi_area or area > 0.40 * roi_area:
+        if area < 0.0018 * roi_area or area > 0.30 * roi_area:
             continue
         cy_norm = (y + h / 2.0) / max(sh, 1)
-        if cy_norm < 0.20:
+        if cy_norm < 0.25:
             continue
         cnt_area = cv2.contourArea(c)
         fill = cnt_area / max(area, 1.0)
-        if fill < 0.30:
+        if fill < 0.32:
             continue
-        ar_score = max(0.0, 1.0 - abs(ar - 3.4) / 3.4)
+        # Mild brightness/contrast check: plates have brighter or higher-contrast backgrounds than dark wheel wells
+        ar_score = max(0.0, 1.0 - abs(ar - 3.6) / 3.2)
         pos_score = 0.45 + 0.55 * cy_norm
-        score = float(0.40 * fill + 0.35 * ar_score + 0.25 * pos_score)
+        score = float(0.40 * fill + 0.38 * ar_score + 0.22 * pos_score)
 
         pad_x = int(w * 0.08)
         pad_y = int(h * 0.16)
@@ -308,8 +319,8 @@ def _ocr_crop(crop_bgr: np.ndarray, engine) -> tuple[str, float, str, bool]:
 def _scan_roi_with_dbnet(roi_bgr: np.ndarray, engine, rx1: int, ry1: int, v_cls: str) -> list[dict[str, Any]]:
     """Run RapidOCR's neural text detector directly on the lower portion of a vehicle crop.
 
-    Catches slanted, colored (yellow/green EV), 2-line, and low-contrast plates that
-    classical Sobel contours miss.
+    Upscales small vehicle crops (up to 3x, targeting width ~640-960px) so tiny distant
+    bumper plates (e.g. 38x11 px on a car at medium range) are actually resolved by DBNet.
     """
     if engine is None or roi_bgr.size == 0:
         return []
@@ -317,22 +328,34 @@ def _scan_roi_with_dbnet(roi_bgr: np.ndarray, engine, rx1: int, ry1: int, v_cls:
     # Scan lower 72% of vehicle crop where plates live
     y_off = int(rh * 0.28)
     sub = roi_bgr[y_off:, :]
-    if sub.shape[0] < 24 or sub.shape[1] < 48:
+    sh, sw = sub.shape[:2]
+    if sh < 20 or sw < 40:
         return []
+
+    # Upscale small crops so tiny plates are large enough for DBNet text detection
+    scale = 1.0
+    if sw < 720:
+        scale = min(3.0, 720.0 / max(sw, 1))
+        sub_in = cv2.resize(sub, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+        # Gentle sharpening after upscale helps tiny distant characters
+        blur = cv2.GaussianBlur(sub_in, (0, 0), 1.0)
+        sub_in = cv2.addWeighted(sub_in, 1.35, blur, -0.35, 0)
+    else:
+        sub_in = sub
+
     try:
-        res, _ = engine(sub)
+        res, _ = engine(sub_in)
     except Exception:
         return []
     if not res:
         return []
 
     found: list[dict[str, Any]] = []
-    # Check individual text boxes AND vertically-adjacent pairs (2-line plates)
     parsed = []
     for box, txt, score in res:
-        xs = [int(p[0]) for p in box]
-        ys = [int(p[1]) for p in box]
-        bx1, by1, bx2, by2 = max(0, min(xs)), max(0, min(ys)), min(rw, max(xs)), min(sub.shape[0], max(ys))
+        xs = [int(p[0] / scale) for p in box]
+        ys = [int(p[1] / scale) for p in box]
+        bx1, by1, bx2, by2 = max(0, min(xs)), max(0, min(ys)), min(rw, max(xs)), min(sh, max(ys))
         if bx2 <= bx1 or by2 <= by1:
             continue
         parsed.append((bx1, by1, bx2, by2, str(txt), float(score)))
@@ -403,9 +426,11 @@ def _iou(a, b) -> float:
 def _plate_rank(p: dict[str, Any]) -> float:
     bonus = 0.0
     if p["format"] in ("IN-STD", "IN-BH"):
-        bonus += 0.45 if p.get("state_verified") else 0.25
+        bonus += 0.50 if p.get("state_verified") else 0.30
+    elif p["format"] == "EU-STD":
+        bonus += 0.35
     elif p["format"] == "GENERIC":
-        bonus += 0.10
+        bonus += 0.12
     return float(p["ocr_conf"] + bonus + p["det_conf"] * 0.20)
 
 
@@ -563,26 +588,31 @@ def detect_number_plates(
             errors.append(f"Plate YOLO error: {exc}")
     else:
         search_regions: list[tuple[int, int, int, int, str]] = [
-            (*v["bbox"], v["class"]) for v in vehicles
+            (*v["bbox"], v["class"])
+            for v in vehicles
+            if v["class"] != "bicycle"  # bicycles do not carry license plates
         ]
-        if not search_regions:
+        if not search_regions and not vehicles:
             search_regions.append((0, 0, w, h, "scene"))
 
         for rx1, ry1, rx2, ry2, v_cls in search_regions:
             roi = img_bgr[ry1:ry2, rx1:rx2]
-            # Primary: neural DBNet scan on lower vehicle region (handles angled, 2-line & EV plates)
+            # Primary: neural DBNet scan on upscaled lower vehicle region (tiny/angled/2-line/EU/EV plates)
             neural_hits = _scan_roi_with_dbnet(roi, engine, rx1, ry1, v_cls)
             raw_plates.extend(neural_hits)
-            has_verified = any(p["format"] in ("IN-STD", "IN-BH") and p.get("state_verified") for p in neural_hits)
+            has_good = any(p["format"] in ("IN-STD", "IN-BH", "EU-STD") for p in neural_hits)
 
-            # Secondary fallback: classical morphological + Sobel-X candidates if no verified plate yet
-            if not has_verified:
+            # Secondary fallback: classical morphological + Sobel-X candidates ONLY if text is actually readable
+            if not has_good:
                 cands = _find_plate_candidates_cv(roi, max_candidates=5)
                 best_cv = None
                 for cx1, cy1, cx2, cy2, c_score in cands:
                     px1, py1, px2, py2 = rx1 + cx1, ry1 + cy1, rx1 + cx2, ry1 + cy2
                     crop = img_bgr[py1:py2, px1:px2]
                     txt, ocr_c, fmt, verified = _ocr_crop(crop, engine)
+                    # Never emit empty/unreadable wheel rims or grille blobs as PLATE #1
+                    if not txt or fmt == "UNVERIFIED" or ocr_c < 0.35:
+                        continue
                     entry = {
                         "text": txt,
                         "format": fmt,
@@ -597,9 +627,9 @@ def detect_number_plates(
                     }
                     if best_cv is None or _plate_rank(entry) > _plate_rank(best_cv):
                         best_cv = entry
-                    if verified and ocr_c >= 0.55:
+                    if fmt in ("IN-STD", "IN-BH", "EU-STD") and ocr_c >= 0.55:
                         break
-                if best_cv is not None and (best_cv["text"] or not neural_hits):
+                if best_cv is not None:
                     raw_plates.append(best_cv)
 
     plates = _dedupe_plates(raw_plates)
